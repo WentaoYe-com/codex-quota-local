@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.5.0
+
+- Added local-first Google Antigravity quota overlay support alongside Codex in the same single-tray-icon process.
+- Added `Run-Follow-All.cmd` and `--follow-all` / `--follow-antigravity` / `--antigravity` / `--all` flags so one running instance automatically attaches a Codex quota bar to Codex/ChatGPT windows and an Antigravity quota bar to Antigravity windows simultaneously.
+- Antigravity quota discovery reads local `~/.gemini/antigravity/daemon/hub_*.json` metadata, verifies live PIDs, queries only `127.0.0.1` loopback `GetUserStatus`, groups models into shared quota pools, and ignores personal profile fields (`name`, `email`, `profilePictureUrl`).
+- Added tray toggles for Codex and Antigravity overlays, Antigravity reset countdown display, and Antigravity titlebar horizontal offset (`142 px / 210 px / 290 px`).
+- Redacted local filesystem paths from missing-log diagnostics.
+- Added 10 synthetic Antigravity regression tests; the test suite now contains 36 synthetic tests.
+
 ## 0.4.1
 
 - Fixed duplicate tray icons in follow mode by keeping the watcher and overlay in one process.

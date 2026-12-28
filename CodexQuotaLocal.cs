@@ -1,7 +1,9 @@
 using System;
+using System.Collections;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
+using System.Globalization;
 using System.IO;
 using System.Net;
 using System.Runtime.InteropServices;
@@ -12,8 +14,8 @@ using System.Web.Script.Serialization;
 using System.Windows.Forms;
 
 [assembly: System.Reflection.AssemblyTitle("Codex Quota Local")]
-[assembly: System.Reflection.AssemblyDescription("Small local-first Codex quota overlay.")]
-[assembly: System.Reflection.AssemblyVersion("0.4.1.0")]
+[assembly: System.Reflection.AssemblyDescription("Small local-first Codex and Antigravity quota overlay.")]
+[assembly: System.Reflection.AssemblyVersion("0.5.0.0")]
 
 internal enum QuotaReadMode
 {
@@ -74,16 +76,51 @@ internal sealed class RadarReading
     public string Url;
 }
 
+internal sealed class AntigravityModelQuota
+{
+    public string Label;
+    public string ModelId;
+    public string Family;
+    public double RemainingPercent;
+    public long ResetAtUnix;
+}
+
+internal sealed class AntigravityPoolQuota
+{
+    public string DisplayName;
+    public string Family;
+    public double RemainingPercent;
+    public long ResetAtUnix;
+    public int ModelCount;
+}
+
+internal sealed class AntigravityQuotaSnapshot
+{
+    public readonly List<AntigravityPoolQuota> Pools = new List<AntigravityPoolQuota>();
+    public string TierName;
+    public string Source;
+    public long ObservedAtUnix;
+    public bool CreditBalanceAvailable;
+    public decimal CreditBalance;
+}
+
 internal static class UnixTime
 {
+    private static readonly DateTime EpochUtc = new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+
     public static long Now()
     {
-        return (long)(DateTime.UtcNow - new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc)).TotalSeconds;
+        return (long)(DateTime.UtcNow - EpochUtc).TotalSeconds;
     }
 
     public static DateTime ToLocal(long unix)
     {
-        return new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc).AddSeconds(unix).ToLocalTime();
+        return EpochUtc.AddSeconds(unix).ToLocalTime();
+    }
+
+    public static long FromUtc(DateTime utc)
+    {
+        return (long)(utc.ToUniversalTime() - EpochUtc).TotalSeconds;
     }
 }
 
@@ -168,7 +205,7 @@ internal static class QuotaReader
         string databasePath = Path.Combine(ResolveCodexHome(), "logs_2.sqlite");
         if (!File.Exists(databasePath))
         {
-            LastDiagnostic = "offline data not found: " + databasePath;
+            LastDiagnostic = "offline data not found";
             return null;
         }
 
@@ -272,7 +309,7 @@ internal static class QuotaReader
             HttpWebRequest request = (HttpWebRequest)WebRequest.Create(endpoint);
             request.Method = "GET";
             request.Accept = "application/json";
-            request.UserAgent = "codex-quota-local/0.3";
+            request.UserAgent = "codex-quota-local/0.5";
             request.Timeout = 8000;
             request.ReadWriteTimeout = 8000;
             request.AllowAutoRedirect = false;
@@ -344,8 +381,8 @@ internal static class QuotaReader
 
             double used;
             if (!Double.TryParse(HeaderValue(body, "x-codex-" + name + "-used-percent"),
-                System.Globalization.NumberStyles.Float,
-                System.Globalization.CultureInfo.InvariantCulture, out used))
+                NumberStyles.Float,
+                CultureInfo.InvariantCulture, out used))
                 continue;
 
             long resetAt;
@@ -448,7 +485,7 @@ internal static class QuotaReader
     private static string Str(Dictionary<string, object> source, string key)
     {
         object value = Raw(source, key);
-        return value == null ? null : Convert.ToString(value, System.Globalization.CultureInfo.InvariantCulture);
+        return value == null ? null : Convert.ToString(value, CultureInfo.InvariantCulture);
     }
 
     private static bool TryDouble(object value, out double result)
@@ -456,7 +493,7 @@ internal static class QuotaReader
         try
         {
             if (value == null) { result = 0; return false; }
-            result = Convert.ToDouble(value, System.Globalization.CultureInfo.InvariantCulture);
+            result = Convert.ToDouble(value, CultureInfo.InvariantCulture);
             return true;
         }
         catch { result = 0; return false; }
@@ -467,7 +504,7 @@ internal static class QuotaReader
         try
         {
             if (value == null) { result = 0; return false; }
-            result = Convert.ToInt64(value, System.Globalization.CultureInfo.InvariantCulture);
+            result = Convert.ToInt64(value, CultureInfo.InvariantCulture);
             return true;
         }
         catch { result = 0; return false; }
@@ -478,7 +515,7 @@ internal static class QuotaReader
         try
         {
             if (value == null) { result = 0; return false; }
-            result = Convert.ToDecimal(value, System.Globalization.CultureInfo.InvariantCulture);
+            result = Convert.ToDecimal(value, CultureInfo.InvariantCulture);
             return true;
         }
         catch { result = 0; return false; }
@@ -489,7 +526,7 @@ internal static class QuotaReader
         try
         {
             if (value == null) { result = false; return false; }
-            result = Convert.ToBoolean(value, System.Globalization.CultureInfo.InvariantCulture);
+            result = Convert.ToBoolean(value, CultureInfo.InvariantCulture);
             return true;
         }
         catch { result = false; return false; }
@@ -541,6 +578,449 @@ internal static class QuotaReader
         if (database == IntPtr.Zero) return "unknown";
         IntPtr pointer = sqlite3_errmsg(database);
         return pointer == IntPtr.Zero ? "unknown" : Marshal.PtrToStringAnsi(pointer);
+    }
+}
+
+internal static class AntigravityQuotaReader
+{
+    public static string LastDiagnostic = "not started";
+
+    internal sealed class DaemonEndpoint
+    {
+        public int Pid;
+        public int Port;
+        public string CsrfToken;
+        public bool UseHttps;
+    }
+
+    public static string ResolveAntigravityHome()
+    {
+        string configured = Environment.GetEnvironmentVariable("ANTIGRAVITY_QUOTA_DATA_DIR");
+        if (!String.IsNullOrWhiteSpace(configured)) return configured;
+        return Path.Combine(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".gemini"), "antigravity");
+    }
+
+    public static AntigravityQuotaSnapshot Read()
+    {
+        List<DaemonEndpoint> endpoints = DiscoverEndpoints(ResolveAntigravityHome(), IsProcessAlive);
+        if (endpoints.Count == 0)
+        {
+            LastDiagnostic = "local daemon not running";
+            return null;
+        }
+
+        string lastError = null;
+        foreach (DaemonEndpoint endpoint in endpoints)
+        {
+            string error;
+            AntigravityQuotaSnapshot snapshot = QueryLocalDaemon(endpoint, out error);
+            if (snapshot != null)
+            {
+                LastDiagnostic = "local daemon ok";
+                return snapshot;
+            }
+            lastError = error;
+        }
+
+        LastDiagnostic = lastError ?? "local daemon unreachable";
+        return null;
+    }
+
+    internal static List<DaemonEndpoint> DiscoverEndpoints(string antigravityHome, Func<int, bool> isPidAlive)
+    {
+        List<DaemonEndpoint> endpoints = new List<DaemonEndpoint>();
+        try
+        {
+            string daemonDir = Path.Combine(antigravityHome, "daemon");
+            if (Directory.Exists(daemonDir))
+            {
+                string[] files = Directory.GetFiles(daemonDir, "hub_*.json");
+                Array.Sort(files, delegate(string a, string b)
+                {
+                    return File.GetLastWriteTimeUtc(b).CompareTo(File.GetLastWriteTimeUtc(a));
+                });
+
+                JavaScriptSerializer serializer = new JavaScriptSerializer();
+                foreach (string file in files)
+                {
+                    try
+                    {
+                        Dictionary<string, object> data = serializer.DeserializeObject(File.ReadAllText(file, Encoding.UTF8)) as Dictionary<string, object>;
+                        if (data == null) continue;
+
+                        int pid;
+                        if (TryInt(Raw(data, "pid"), out pid) && pid > 0)
+                        {
+                            if (isPidAlive != null && !isPidAlive(pid)) continue;
+                        }
+
+                        string token = Str(data, "csrfToken");
+                        if (String.IsNullOrWhiteSpace(token)) continue;
+
+                        int httpPort;
+                        if (TryInt(Raw(data, "httpPort"), out httpPort) && httpPort > 0 && httpPort <= 65535)
+                        {
+                            endpoints.Add(new DaemonEndpoint
+                            {
+                                Pid = pid,
+                                Port = httpPort,
+                                CsrfToken = token,
+                                UseHttps = false
+                            });
+                        }
+
+                        int httpsPort;
+                        if (TryInt(Raw(data, "httpsPort"), out httpsPort) && httpsPort > 0 && httpsPort <= 65535)
+                        {
+                            endpoints.Add(new DaemonEndpoint
+                            {
+                                Pid = pid,
+                                Port = httpsPort,
+                                CsrfToken = token,
+                                UseHttps = true
+                            });
+                        }
+                    }
+                    catch { }
+                }
+            }
+        }
+        catch { }
+        return endpoints;
+    }
+
+    internal static bool IsAllowedLoopbackEndpoint(Uri endpoint)
+    {
+        if (endpoint == null) return false;
+        if (!endpoint.Scheme.Equals("http", StringComparison.OrdinalIgnoreCase) &&
+            !endpoint.Scheme.Equals("https", StringComparison.OrdinalIgnoreCase))
+            return false;
+        return endpoint.Host.Equals("127.0.0.1", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static AntigravityQuotaSnapshot QueryLocalDaemon(DaemonEndpoint target, out string error)
+    {
+        error = null;
+        try
+        {
+            string scheme = target.UseHttps ? "https" : "http";
+            Uri uri = new Uri(scheme + "://127.0.0.1:" + target.Port + "/exa.language_server_pb.LanguageServerService/GetUserStatus");
+            if (!IsAllowedLoopbackEndpoint(uri))
+            {
+                error = "blocked request: loopback allowlist failed";
+                return null;
+            }
+
+            HttpWebRequest request = (HttpWebRequest)WebRequest.Create(uri);
+            request.Method = "POST";
+            request.ContentType = "application/json";
+            request.Accept = "application/json";
+            request.Timeout = 4000;
+            request.ReadWriteTimeout = 4000;
+            request.AllowAutoRedirect = false;
+            request.CachePolicy = new System.Net.Cache.RequestCachePolicy(System.Net.Cache.RequestCacheLevel.NoCacheNoStore);
+            request.Headers["Connect-Protocol-Version"] = "1";
+            request.Headers["x-antigravity-csrf-token"] = target.CsrfToken;
+            request.Headers["x-codeium-csrf-token"] = target.CsrfToken;
+            if (target.UseHttps)
+            {
+                request.ServerCertificateValidationCallback = delegate(object s,
+                    System.Security.Cryptography.X509Certificates.X509Certificate cert,
+                    System.Security.Cryptography.X509Certificates.X509Chain chain,
+                    System.Net.Security.SslPolicyErrors sslErrors)
+                {
+                    HttpWebRequest r = s as HttpWebRequest;
+                    return r != null && r.RequestUri.Host.Equals("127.0.0.1", StringComparison.OrdinalIgnoreCase);
+                };
+            }
+
+            byte[] payload = Encoding.UTF8.GetBytes("{\"metadata\":{\"ideName\":\"antigravity\",\"extensionName\":\"antigravity\",\"locale\":\"en\"}}");
+            request.ContentLength = payload.Length;
+            using (Stream requestStream = request.GetRequestStream())
+            {
+                requestStream.Write(payload, 0, payload.Length);
+            }
+
+            string json;
+            using (HttpWebResponse response = (HttpWebResponse)request.GetResponse())
+            using (StreamReader reader = new StreamReader(response.GetResponseStream(), Encoding.UTF8))
+            {
+                if (response.StatusCode != HttpStatusCode.OK)
+                {
+                    error = "local daemon HTTP " + (int)response.StatusCode;
+                    return null;
+                }
+                json = reader.ReadToEnd();
+            }
+
+            AntigravityQuotaSnapshot snapshot = ParseUserStatusSnapshot(json, UnixTime.Now());
+            if (snapshot == null || snapshot.Pools.Count == 0)
+            {
+                error = "local daemon returned no model quota pools";
+                return null;
+            }
+            return snapshot;
+        }
+        catch (WebException exception)
+        {
+            HttpWebResponse response = exception.Response as HttpWebResponse;
+            error = response == null ? "local daemon request failed: " + exception.Status : "local daemon HTTP " + (int)response.StatusCode;
+            return null;
+        }
+        catch (Exception exception)
+        {
+            error = "local daemon failed: " + exception.GetType().Name;
+            return null;
+        }
+    }
+
+    internal static AntigravityQuotaSnapshot ParseUserStatusSnapshot(string json, long observedAt)
+    {
+        if (String.IsNullOrWhiteSpace(json)) return null;
+        JavaScriptSerializer serializer = new JavaScriptSerializer();
+        serializer.MaxJsonLength = 16 * 1024 * 1024;
+        Dictionary<string, object> root = serializer.DeserializeObject(json) as Dictionary<string, object>;
+        Dictionary<string, object> userStatus = Dict(root, "userStatus");
+        if (userStatus == null) return null;
+
+        AntigravityQuotaSnapshot snapshot = new AntigravityQuotaSnapshot();
+        snapshot.Source = "local";
+        snapshot.ObservedAtUnix = observedAt;
+
+        // Intentionally ignore personal profile fields (name, email, profilePictureUrl).
+        Dictionary<string, object> userTier = Dict(userStatus, "userTier");
+        if (userTier != null)
+        {
+            snapshot.TierName = Str(userTier, "name");
+            object[] credits = ArrayValue(userTier, "availableCredits");
+            if (credits != null)
+            {
+                foreach (object entry in credits)
+                {
+                    Dictionary<string, object> creditObj = entry as Dictionary<string, object>;
+                    decimal amount;
+                    if (creditObj != null && TryDecimal(Raw(creditObj, "creditAmount"), out amount))
+                    {
+                        snapshot.CreditBalanceAvailable = true;
+                        snapshot.CreditBalance += Math.Max(0, amount);
+                    }
+                }
+            }
+        }
+
+        if (String.IsNullOrWhiteSpace(snapshot.TierName))
+        {
+            Dictionary<string, object> planStatus = Dict(userStatus, "planStatus");
+            Dictionary<string, object> planInfo = Dict(planStatus, "planInfo");
+            snapshot.TierName = Str(planInfo, "planName");
+        }
+
+        Dictionary<string, object> cascade = Dict(userStatus, "cascadeModelConfigData");
+        object[] configs = ArrayValue(cascade, "clientModelConfigs");
+        if (configs == null || configs.Length == 0) return snapshot;
+
+        List<AntigravityModelQuota> models = new List<AntigravityModelQuota>();
+        foreach (object item in configs)
+        {
+            Dictionary<string, object> config = item as Dictionary<string, object>;
+            Dictionary<string, object> quotaInfo = Dict(config, "quotaInfo");
+            if (config == null || quotaInfo == null) continue;
+
+            double fraction;
+            if (!TryDouble(Raw(quotaInfo, "remainingFraction"), out fraction))
+                fraction = 0.0;
+
+            string label = Str(config, "label") ?? "Model";
+            string modelId = Str(config, "modelId");
+            if (String.IsNullOrWhiteSpace(modelId))
+            {
+                Dictionary<string, object> alias = Dict(config, "modelOrAlias");
+                modelId = Str(alias, "model") ?? String.Empty;
+            }
+
+            long resetUnix = 0;
+            string resetText = Str(quotaInfo, "resetTime");
+            DateTime resetUtc;
+            if (!String.IsNullOrWhiteSpace(resetText) &&
+                DateTime.TryParse(resetText, CultureInfo.InvariantCulture,
+                    DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out resetUtc))
+            {
+                resetUnix = UnixTime.FromUtc(resetUtc);
+            }
+
+            models.Add(new AntigravityModelQuota
+            {
+                Label = label,
+                ModelId = modelId,
+                Family = ClassifyFamily(label, modelId),
+                RemainingPercent = Clamp(fraction * 100.0),
+                ResetAtUnix = resetUnix
+            });
+        }
+
+        Dictionary<string, AntigravityPoolQuota> buckets = new Dictionary<string, AntigravityPoolQuota>(StringComparer.Ordinal);
+        Dictionary<string, string> firstLabel = new Dictionary<string, string>(StringComparer.Ordinal);
+        List<string> keys = new List<string>();
+
+        foreach (AntigravityModelQuota model in models)
+        {
+            long resetMinute = model.ResetAtUnix > 0 ? (model.ResetAtUnix / 60) : 0;
+            string pctKey = Math.Round(model.RemainingPercent, 2).ToString("0.00", CultureInfo.InvariantCulture);
+            string key = model.Family + "|" + pctKey + "|" + resetMinute.ToString(CultureInfo.InvariantCulture);
+
+            AntigravityPoolQuota pool;
+            if (!buckets.TryGetValue(key, out pool))
+            {
+                pool = new AntigravityPoolQuota
+                {
+                    Family = model.Family,
+                    DisplayName = FamilyDisplayName(model.Family),
+                    RemainingPercent = model.RemainingPercent,
+                    ResetAtUnix = model.ResetAtUnix,
+                    ModelCount = 0
+                };
+                buckets[key] = pool;
+                firstLabel[key] = model.Label;
+                keys.Add(key);
+            }
+            pool.ModelCount++;
+        }
+
+        Dictionary<string, int> displayNameCounts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        foreach (string key in keys)
+        {
+            string display = buckets[key].DisplayName;
+            int count;
+            displayNameCounts[display] = displayNameCounts.TryGetValue(display, out count) ? count + 1 : 1;
+        }
+
+        foreach (string key in keys)
+        {
+            AntigravityPoolQuota pool = buckets[key];
+            if (displayNameCounts[pool.DisplayName] > 1)
+            {
+                pool.DisplayName = ShortenLabel(firstLabel[key]);
+            }
+            snapshot.Pools.Add(pool);
+        }
+
+        snapshot.Pools.Sort(delegate(AntigravityPoolQuota a, AntigravityPoolQuota b)
+        {
+            int byFamily = FamilyRank(a.Family).CompareTo(FamilyRank(b.Family));
+            if (byFamily != 0) return byFamily;
+            return String.Compare(a.DisplayName, b.DisplayName, StringComparison.OrdinalIgnoreCase);
+        });
+
+        return snapshot;
+    }
+
+    private static string ClassifyFamily(string label, string modelId)
+    {
+        string text = ((label ?? String.Empty) + " " + (modelId ?? String.Empty)).ToLowerInvariant();
+        if (text.Contains("flash")) return "gemini_flash";
+        if (text.Contains("gemini") || text.Contains("orchestrator")) return "gemini";
+        if (text.Contains("claude") || text.Contains("sonnet") || text.Contains("opus") || text.Contains("haiku")) return "claude";
+        if (text.Contains("gpt") || text.Contains("o1") || text.Contains("o3")) return "gpt";
+        return "other";
+    }
+
+    private static string FamilyDisplayName(string family)
+    {
+        if (family == "gemini") return "Gemini";
+        if (family == "gemini_flash") return "Flash";
+        if (family == "claude") return "Claude";
+        if (family == "gpt") return "GPT";
+        return "Model";
+    }
+
+    private static int FamilyRank(string family)
+    {
+        if (family == "gemini") return 0;
+        if (family == "gemini_flash") return 1;
+        if (family == "claude") return 2;
+        if (family == "gpt") return 3;
+        return 4;
+    }
+
+    private static string ShortenLabel(string label)
+    {
+        if (String.IsNullOrWhiteSpace(label)) return "Model";
+        int paren = label.IndexOf('(');
+        string text = paren > 0 ? label.Substring(0, paren).Trim() : label.Trim();
+        return text.Length <= 14 ? text : text.Substring(0, 14).Trim();
+    }
+
+    private static bool IsProcessAlive(int pid)
+    {
+        try
+        {
+            using (Process process = Process.GetProcessById(pid))
+                return !process.HasExited;
+        }
+        catch { return false; }
+    }
+
+    private static double Clamp(double value)
+    {
+        return Math.Max(0, Math.Min(100, value));
+    }
+
+    private static object Raw(Dictionary<string, object> source, string key)
+    {
+        object value;
+        return source != null && source.TryGetValue(key, out value) ? value : null;
+    }
+
+    private static Dictionary<string, object> Dict(Dictionary<string, object> source, string key)
+    {
+        return Raw(source, key) as Dictionary<string, object>;
+    }
+
+    private static object[] ArrayValue(Dictionary<string, object> source, string key)
+    {
+        object value = Raw(source, key);
+        if (value is object[]) return (object[])value;
+        ArrayList list = value as ArrayList;
+        return list == null ? null : list.ToArray();
+    }
+
+    private static string Str(Dictionary<string, object> source, string key)
+    {
+        object value = Raw(source, key);
+        return value == null ? null : Convert.ToString(value, CultureInfo.InvariantCulture);
+    }
+
+    private static bool TryInt(object value, out int result)
+    {
+        try
+        {
+            if (value == null) { result = 0; return false; }
+            result = Convert.ToInt32(value, CultureInfo.InvariantCulture);
+            return true;
+        }
+        catch { result = 0; return false; }
+    }
+
+    private static bool TryDouble(object value, out double result)
+    {
+        try
+        {
+            if (value == null) { result = 0; return false; }
+            result = Convert.ToDouble(value, CultureInfo.InvariantCulture);
+            return true;
+        }
+        catch { result = 0; return false; }
+    }
+
+    private static bool TryDecimal(object value, out decimal result)
+    {
+        try
+        {
+            if (value == null) { result = 0; return false; }
+            result = Convert.ToDecimal(value, CultureInfo.InvariantCulture);
+            return true;
+        }
+        catch { result = 0; return false; }
     }
 }
 
@@ -661,9 +1141,10 @@ internal static class RadarReader
         HttpWebRequest request = (HttpWebRequest)WebRequest.Create(endpoint);
         request.Method = "GET";
         request.Accept = "application/json";
-        request.UserAgent = "codex-quota-local/0.3";
+        request.UserAgent = "codex-quota-local/0.5";
         request.Timeout = 8000;
         request.ReadWriteTimeout = 8000;
+        request.AllowAutoRedirect = false;
 
         string json;
         using (HttpWebResponse response = (HttpWebResponse)request.GetResponse())
@@ -727,7 +1208,7 @@ internal static class RadarReader
     private static string Str(Dictionary<string, object> source, string key)
     {
         object value = Raw(source, key);
-        return value == null ? null : Convert.ToString(value, System.Globalization.CultureInfo.InvariantCulture);
+        return value == null ? null : Convert.ToString(value, CultureInfo.InvariantCulture);
     }
 
     private static int IntValue(Dictionary<string, object> source, string key, int fallback)
@@ -735,7 +1216,7 @@ internal static class RadarReader
         try
         {
             object value = Raw(source, key);
-            return value == null ? fallback : Math.Max(0, Math.Min(100, Convert.ToInt32(value, System.Globalization.CultureInfo.InvariantCulture)));
+            return value == null ? fallback : Math.Max(0, Math.Min(100, Convert.ToInt32(value, CultureInfo.InvariantCulture)));
         }
         catch { return fallback; }
     }
@@ -750,137 +1231,66 @@ internal static class CodexHost
 
     public static bool IsHostProcessName(string processName)
     {
-        return processName.Equals("ChatGPT", StringComparison.OrdinalIgnoreCase) ||
-            processName.Equals("Codex", StringComparison.OrdinalIgnoreCase);
+        return !String.IsNullOrEmpty(processName) &&
+            (processName.Equals("ChatGPT", StringComparison.OrdinalIgnoreCase) ||
+             processName.Equals("Codex", StringComparison.OrdinalIgnoreCase));
     }
 
     private static bool IsProcessRunning(string processName)
     {
-        try { return Process.GetProcessesByName(processName).Length > 0; }
+        try
+        {
+            Process[] list = Process.GetProcessesByName(processName);
+            bool any = list.Length > 0;
+            foreach (Process p in list) p.Dispose();
+            return any;
+        }
         catch { return false; }
     }
 }
 
-internal sealed class CodexFollowerContext : ApplicationContext
+internal static class AntigravityHost
 {
-    private readonly string[] args;
-    private readonly NotifyIcon trayIcon;
-    private readonly ToolStripMenuItem statusItem;
-    private readonly System.Windows.Forms.Timer timer;
-    private QuotaOverlayForm overlay;
-
-    public CodexFollowerContext(string[] arguments)
+    public static bool IsRunning()
     {
-        args = arguments;
-
-        ContextMenuStrip menu = new ContextMenuStrip();
-        statusItem = new ToolStripMenuItem("Waiting for Codex");
-        statusItem.Enabled = false;
-        ToolStripMenuItem exitItem = new ToolStripMenuItem("Exit follower");
-        exitItem.Click += delegate { ExitThread(); };
-        menu.Items.Add(statusItem);
-        menu.Items.Add(new ToolStripSeparator());
-        menu.Items.Add(exitItem);
-
-        trayIcon = new NotifyIcon();
-        trayIcon.Icon = SystemIcons.Information;
-        trayIcon.Text = "Codex Quota Follower";
-        trayIcon.ContextMenuStrip = menu;
-        trayIcon.Visible = true;
-
-        timer = new System.Windows.Forms.Timer();
-        timer.Interval = 2000;
-        timer.Tick += delegate { Tick(); };
-        timer.Start();
-        Tick();
+        try
+        {
+            Process[] list = Process.GetProcessesByName("Antigravity");
+            bool any = list.Length > 0;
+            foreach (Process p in list) p.Dispose();
+            return any;
+        }
+        catch { return false; }
     }
 
-    protected override void ExitThreadCore()
+    public static bool IsHostProcessName(string processName)
     {
-        timer.Stop();
-        if (overlay != null && !overlay.IsDisposed) overlay.Close();
-        trayIcon.Visible = false;
-        trayIcon.Dispose();
-        base.ExitThreadCore();
-    }
-
-    private void Tick()
-    {
-        bool hostRunning = CodexHost.IsRunning();
-        if (hostRunning && (overlay == null || overlay.IsDisposed))
-        {
-            trayIcon.Visible = false;
-            try
-            {
-                overlay = Program.CreateFollowerOverlay(args, delegate { ExitThread(); });
-                IntPtr handle = overlay.Handle;
-            }
-            catch
-            {
-                if (overlay != null) overlay.Dispose();
-                overlay = null;
-                statusItem.Text = "Unable to start overlay";
-                trayIcon.Visible = true;
-                return;
-            }
-        }
-        else if (!hostRunning && overlay != null)
-        {
-            if (!overlay.IsDisposed) overlay.Close();
-            overlay = null;
-        }
-
-        statusItem.Text = hostRunning ? "Codex running" : "Waiting for Codex";
-        trayIcon.Text = hostRunning ? "Codex Quota Follower: running" : "Codex Quota Follower: waiting";
-        trayIcon.Visible = !hostRunning;
+        return !String.IsNullOrEmpty(processName) &&
+            processName.Equals("Antigravity", StringComparison.OrdinalIgnoreCase);
     }
 }
 
-internal sealed class QuotaOverlayForm : Form
+internal sealed class WindowAttachmentOverlay : Form
 {
     private const int GwlHwndParent = -8;
     private const int WsExToolWindow = 0x00000080;
     private const int WsExNoActivate = 0x08000000;
     private const int WsExTransparent = 0x00000020;
     private const uint GaRoot = 2;
+    private const uint GwOwner = 4;
     private const int DwmwaExtendedFrameBounds = 9;
     private const uint SwpNoActivate = 0x0010;
     private const uint SwpNoZOrder = 0x0004;
     private const uint SwpShowWindow = 0x0040;
 
-    private QuotaReadMode quotaMode;
-    private bool radarMode;
-    private bool balanceMode;
-    private bool exitWithCodex;
-    private bool hostSeen;
-    private int hostMissingSeconds;
-    private int quotaIntervalSeconds;
-    private int radarIntervalSeconds;
-    private readonly Label label;
-    private readonly NotifyIcon trayIcon;
-    private readonly System.Windows.Forms.Timer timer;
-    private readonly ToolStripMenuItem refreshItem;
-    private readonly ToolStripMenuItem liveItem;
-    private readonly ToolStripMenuItem radarItem;
-    private readonly ToolStripMenuItem balanceItem;
-    private readonly ToolStripMenuItem quotaModeMenu;
-    private readonly ToolStripMenuItem quotaAutoItem;
-    private readonly ToolStripMenuItem quotaOfflineOnlyItem;
-    private readonly ToolStripMenuItem quotaLiveFirstItem;
-    private readonly ToolStripMenuItem quotaRefreshMenu;
-    private readonly ToolStripMenuItem radarRefreshMenu;
-    private IntPtr trackedWindow = IntPtr.Zero;
-    private IntPtr ownedWindow = IntPtr.Zero;
-    private bool allowVisible;
-    private int refreshInProgress;
-    private int quotaCountdown;
-    private int radarCountdown;
-    private QuotaSnapshot latest;
-    private RadarSnapshot latestRadar;
+    private delegate bool EnumWindowsProc(IntPtr hwnd, IntPtr lParam);
 
     [DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] private static extern IntPtr GetAncestor(IntPtr hwnd, uint flags);
+    [DllImport("user32.dll")] private static extern IntPtr GetWindow(IntPtr hwnd, uint cmd);
+    [DllImport("user32.dll")] private static extern bool EnumWindows(EnumWindowsProc callback, IntPtr lParam);
     [DllImport("user32.dll")] private static extern bool IsWindow(IntPtr hwnd);
+    [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr hwnd);
     [DllImport("user32.dll")] private static extern bool IsIconic(IntPtr hwnd);
     [DllImport("user32.dll")] private static extern bool GetWindowRect(IntPtr hwnd, out Rect rect);
     [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint processId);
@@ -890,14 +1300,22 @@ internal sealed class QuotaOverlayForm : Form
     [DllImport("user32.dll", EntryPoint = "SetWindowLong", SetLastError = true)] private static extern IntPtr SetWindowLongPtr32(IntPtr hwnd, int index, IntPtr value);
     [DllImport("dwmapi.dll")] private static extern int DwmGetWindowAttribute(IntPtr hwnd, int attribute, out Rect rect, int size);
 
-    public QuotaOverlayForm(QuotaReadMode mode, bool radar, bool balance, int quotaInterval, int radarInterval, bool exitWithHost, Action exitFollower = null)
+    private readonly Func<string, bool> matchesProcessName;
+    private readonly Label label;
+    private IntPtr trackedWindow = IntPtr.Zero;
+    private IntPtr ownedWindow = IntPtr.Zero;
+    private bool allowVisible;
+    private int lastX, lastY, lastW, lastH;
+    private DateTime lastScanUtc = DateTime.MinValue;
+
+    public int RightReservePx;
+    public bool EnabledByUser = true;
+
+    public WindowAttachmentOverlay(Func<string, bool> hostMatcher, int defaultRightReservePx, string initialText)
     {
-        quotaMode = mode;
-        radarMode = radar;
-        balanceMode = balance && mode != QuotaReadMode.OfflineOnly;
-        exitWithCodex = exitWithHost;
-        quotaIntervalSeconds = Math.Max(2, quotaInterval);
-        radarIntervalSeconds = Math.Max(30, radarInterval);
+        matchesProcessName = hostMatcher;
+        RightReservePx = defaultRightReservePx;
+
         FormBorderStyle = FormBorderStyle.None;
         ShowInTaskbar = false;
         TopMost = false;
@@ -912,71 +1330,23 @@ internal sealed class QuotaOverlayForm : Form
         label.ForeColor = Color.FromArgb(238, 238, 242);
         label.Font = new Font("Segoe UI", 9.0f, FontStyle.Regular, GraphicsUnit.Point);
         label.AutoEllipsis = true;
-        label.Text = InitialQuotaText(quotaMode);
+        label.Text = initialText;
         Controls.Add(label);
+    }
 
-        ContextMenuStrip menu = new ContextMenuStrip();
-        refreshItem = new ToolStripMenuItem("Refresh now");
-        refreshItem.Click += delegate { RefreshData(true); };
-        liveItem = new ToolStripMenuItem("Quota source: waiting");
-        liveItem.Enabled = false;
-        quotaModeMenu = new ToolStripMenuItem("Quota mode");
-        quotaAutoItem = new ToolStripMenuItem("Auto: logs, then live");
-        quotaAutoItem.Click += delegate { SetQuotaMode(QuotaReadMode.Auto); };
-        quotaOfflineOnlyItem = new ToolStripMenuItem("Offline only");
-        quotaOfflineOnlyItem.Click += delegate { SetQuotaMode(QuotaReadMode.OfflineOnly); };
-        quotaLiveFirstItem = new ToolStripMenuItem("Live first");
-        quotaLiveFirstItem.Click += delegate { SetQuotaMode(QuotaReadMode.LiveFirst); };
-        quotaModeMenu.DropDownItems.Add(quotaAutoItem);
-        quotaModeMenu.DropDownItems.Add(quotaOfflineOnlyItem);
-        quotaModeMenu.DropDownItems.Add(quotaLiveFirstItem);
-        radarItem = new ToolStripMenuItem("Reset radar: off");
-        radarItem.Click += delegate { SetRadarMode(!radarMode); };
-        balanceItem = new ToolStripMenuItem("Credit balance: off");
-        balanceItem.Click += delegate { SetBalanceMode(!balanceMode); };
-        quotaRefreshMenu = new ToolStripMenuItem("Quota refresh");
-        AddIntervalItem(quotaRefreshMenu, "5 seconds", 5, true);
-        AddIntervalItem(quotaRefreshMenu, "10 seconds", 10, true);
-        AddIntervalItem(quotaRefreshMenu, "30 seconds", 30, true);
-        AddIntervalItem(quotaRefreshMenu, "1 minute", 60, true);
-        radarRefreshMenu = new ToolStripMenuItem("Radar refresh");
-        AddIntervalItem(radarRefreshMenu, "1 minute", 60, false);
-        AddIntervalItem(radarRefreshMenu, "5 minutes", 300, false);
-        AddIntervalItem(radarRefreshMenu, "10 minutes", 600, false);
-        AddIntervalItem(radarRefreshMenu, "30 minutes", 1800, false);
-        ToolStripMenuItem exitItem = new ToolStripMenuItem(exitFollower == null ? "Exit" : "Exit follower");
-        exitItem.Click += delegate { if (exitFollower == null) Close(); else exitFollower(); };
-        menu.Items.Add(refreshItem);
-        menu.Items.Add(liveItem);
-        menu.Items.Add(quotaModeMenu);
-        menu.Items.Add(radarItem);
-        menu.Items.Add(balanceItem);
-        menu.Items.Add(quotaRefreshMenu);
-        menu.Items.Add(radarRefreshMenu);
-        menu.Items.Add(new ToolStripSeparator());
-        menu.Items.Add(exitItem);
-        UpdateMenuState(null, null);
-
-        trayIcon = new NotifyIcon();
-        trayIcon.Icon = SystemIcons.Information;
-        trayIcon.Text = "Codex Quota Local (" + QuotaModeText(quotaMode) + ")";
-        trayIcon.ContextMenuStrip = menu;
-        trayIcon.Visible = true;
-
-        timer = new System.Windows.Forms.Timer();
-        timer.Interval = 1000;
-        timer.Tick += OnTick;
-        timer.Start();
-        quotaCountdown = 0;
-        radarCountdown = 0;
-
-        FormClosed += delegate
+    public string OverlayText
+    {
+        get { return label.Text; }
+        set
         {
-            timer.Stop();
-            trayIcon.Visible = false;
-            trayIcon.Dispose();
-            menu.Dispose();
-        };
+            if (label.Text != value)
+            {
+                label.Text = value;
+                lastW = 0;
+                if (trackedWindow != IntPtr.Zero && EnabledByUser && IsTargetWindow(trackedWindow))
+                    PositionForWindow(trackedWindow);
+            }
+        }
     }
 
     protected override bool ShowWithoutActivation { get { return true; } }
@@ -997,223 +1367,249 @@ internal sealed class QuotaOverlayForm : Form
         else base.SetVisibleCore(value);
     }
 
-    private void OnTick(object sender, EventArgs e)
+    public void TrackWindow()
     {
-        if (ShouldExitWithCodex()) { Close(); return; }
-        if (latest != null && !QuotaFreshness.IsCurrent(latest, UnixTime.Now()))
+        if (!EnabledByUser)
         {
-            latest = null;
-            label.Text = FormatSnapshot(null, latestRadar, balanceMode);
-            trayIcon.Text = ShortTrayText(label.Text);
-            UpdateMenuState(null, latestRadar);
-            quotaCountdown = 0;
+            HideOverlay();
+            return;
         }
-        TrackCodexWindow();
-        if (quotaCountdown > 0) quotaCountdown--;
-        if (radarMode && radarCountdown > 0) radarCountdown--;
-        if (quotaCountdown <= 0 || (radarMode && radarCountdown <= 0))
-            RefreshData(false);
-    }
 
-    private void RefreshData(bool force)
-    {
-        if (Interlocked.Exchange(ref refreshInProgress, 1) != 0) return;
-        bool readQuota = force || quotaCountdown <= 0;
-        bool readRadar = radarMode && (force || radarCountdown <= 0);
-        QuotaReadMode readMode = quotaMode;
-        bool readRadarEnabled = radarMode;
-        bool readBalanceEnabled = balanceMode;
-        ThreadPool.QueueUserWorkItem(delegate
+        IntPtr foreground = GetForegroundWindow();
+        if (foreground != IntPtr.Zero)
         {
-            QuotaSnapshot snapshot = readQuota ? QuotaReader.Read(readMode, readBalanceEnabled) : latest;
-            RadarSnapshot radar = readRadar ? RadarReader.Read() : latestRadar;
-            try
+            IntPtr root = GetAncestor(foreground, GaRoot);
+            if (root == IntPtr.Zero) root = foreground;
+            if (root != Handle && IsTargetWindow(root))
             {
-                if (!IsDisposed && IsHandleCreated)
-                {
-                    BeginInvoke((MethodInvoker)delegate
-                    {
-                        if (IsDisposed) { Interlocked.Exchange(ref refreshInProgress, 0); return; }
-                        if (readMode != quotaMode || readBalanceEnabled != balanceMode)
-                        {
-                            Interlocked.Exchange(ref refreshInProgress, 0);
-                            quotaCountdown = 0;
-                            RefreshData(false);
-                            return;
-                        }
-                        if (!radarMode) radar = null;
-                        latest = snapshot;
-                        latestRadar = radar;
-                        label.Text = FormatSnapshot(snapshot, radar, balanceMode);
-                        trayIcon.Text = ShortTrayText(label.Text);
-                        UpdateMenuState(snapshot, radar);
-                        if (readQuota) quotaCountdown = quotaIntervalSeconds;
-                        if (readRadar && readRadarEnabled) radarCountdown = radar == null ? 60 : radarIntervalSeconds;
-                        Interlocked.Exchange(ref refreshInProgress, 0);
-                    });
-                }
-                else Interlocked.Exchange(ref refreshInProgress, 0);
+                trackedWindow = root;
+                PositionForWindow(root);
+                return;
             }
-            catch
+        }
+
+        if (trackedWindow != IntPtr.Zero && IsTargetWindow(trackedWindow))
+        {
+            PositionForWindow(trackedWindow);
+            return;
+        }
+
+        trackedWindow = IntPtr.Zero;
+
+        if ((DateTime.UtcNow - lastScanUtc).TotalMilliseconds >= 900)
+        {
+            lastScanUtc = DateTime.UtcNow;
+            IntPtr candidate = FindVisibleTargetWindow();
+            if (candidate != IntPtr.Zero)
             {
-                Interlocked.Exchange(ref refreshInProgress, 0);
+                trackedWindow = candidate;
+                PositionForWindow(candidate);
+                return;
             }
-        });
+        }
+
+        HideOverlay();
     }
 
-    private void SetQuotaMode(QuotaReadMode mode)
+    private IntPtr FindVisibleTargetWindow()
     {
-        if (quotaMode == mode) return;
-        quotaMode = mode;
-        if (quotaMode == QuotaReadMode.OfflineOnly) balanceMode = false;
-        quotaCountdown = 0;
-        latest = null;
-        label.Text = InitialQuotaText(quotaMode);
-        trayIcon.Text = ShortTrayText(label.Text);
-        UpdateMenuState(null, latestRadar);
-        RefreshData(true);
-    }
+        IntPtr best = IntPtr.Zero;
+        long bestArea = 0;
 
-    private void SetRadarMode(bool enabled)
-    {
-        if (radarMode == enabled) return;
-        radarMode = enabled;
-        radarCountdown = 0;
-        if (!radarMode) latestRadar = null;
-        label.Text = FormatSnapshot(latest, latestRadar, balanceMode);
-        trayIcon.Text = ShortTrayText(label.Text);
-        UpdateMenuState(latest, latestRadar);
-        if (radarMode) RefreshData(true);
-    }
-
-    private void SetBalanceMode(bool enabled)
-    {
-        if (quotaMode == QuotaReadMode.OfflineOnly || balanceMode == enabled) return;
-        balanceMode = enabled;
-        quotaCountdown = 0;
-        latest = null;
-        label.Text = InitialQuotaText(quotaMode);
-        trayIcon.Text = ShortTrayText(label.Text);
-        UpdateMenuState(null, latestRadar);
-        RefreshData(false);
-    }
-
-    private void SetQuotaInterval(int seconds)
-    {
-        quotaIntervalSeconds = Math.Max(2, seconds);
-        quotaCountdown = 0;
-        UpdateMenuState(latest, latestRadar);
-        RefreshData(false);
-    }
-
-    private void SetRadarInterval(int seconds)
-    {
-        radarIntervalSeconds = Math.Max(30, seconds);
-        radarCountdown = 0;
-        UpdateMenuState(latest, latestRadar);
-        if (radarMode) RefreshData(false);
-    }
-
-    private void AddIntervalItem(ToolStripMenuItem menu, string text, int seconds, bool quota)
-    {
-        ToolStripMenuItem item = new ToolStripMenuItem(text);
-        item.Tag = seconds;
-        item.Click += delegate
+        EnumWindows(delegate(IntPtr hwnd, IntPtr lParam)
         {
-            if (quota) SetQuotaInterval(seconds);
-            else SetRadarInterval(seconds);
-        };
-        menu.DropDownItems.Add(item);
+            if (hwnd == Handle || !IsWindowVisible(hwnd) || IsIconic(hwnd)) return true;
+            if (GetWindow(hwnd, GwOwner) != IntPtr.Zero) return true;
+            Rect bounds;
+            if (!TryGetBounds(hwnd, out bounds)) return true;
+            int w = bounds.Right - bounds.Left;
+            int h = bounds.Bottom - bounds.Top;
+            if (w < 360 || h < 220) return true;
+            if (!IsMatchingProcess(hwnd)) return true;
+
+            long area = (long)w * h;
+            if (area > bestArea)
+            {
+                bestArea = area;
+                best = hwnd;
+            }
+            return true;
+        }, IntPtr.Zero);
+
+        return best;
     }
 
-    private void UpdateMenuState(QuotaSnapshot snapshot, RadarSnapshot radar)
+    private bool IsTargetWindow(IntPtr window)
     {
-        liveItem.Text = FormatQuotaMenuText(snapshot, quotaMode);
-        quotaAutoItem.Checked = quotaMode == QuotaReadMode.Auto;
-        quotaOfflineOnlyItem.Checked = quotaMode == QuotaReadMode.OfflineOnly;
-        quotaLiveFirstItem.Checked = quotaMode == QuotaReadMode.LiveFirst;
-        radarItem.Checked = radarMode;
-        radarItem.Text = radarMode ? FormatRadarMenuText(radar) : "Reset radar: off";
-        balanceItem.Enabled = quotaMode != QuotaReadMode.OfflineOnly;
-        balanceItem.Checked = balanceMode;
-        balanceItem.Text = balanceMode ? "Credit balance: on" : "Credit balance: off";
-        SetIntervalChecks(quotaRefreshMenu, quotaIntervalSeconds);
-        SetIntervalChecks(radarRefreshMenu, radarIntervalSeconds);
+        if (window == IntPtr.Zero || window == Handle) return false;
+        if (!IsWindow(window) || !IsWindowVisible(window) || IsIconic(window)) return false;
+        Rect bounds;
+        if (!TryGetBounds(window, out bounds)) return false;
+        if ((bounds.Right - bounds.Left) < 320 || (bounds.Bottom - bounds.Top) < 180) return false;
+        return IsMatchingProcess(window);
     }
 
-    private static void SetIntervalChecks(ToolStripMenuItem menu, int seconds)
+    private bool IsMatchingProcess(IntPtr window)
     {
-        foreach (ToolStripItem child in menu.DropDownItems)
+        uint processId;
+        GetWindowThreadProcessId(window, out processId);
+        if (processId == 0) return false;
+        try
         {
-            ToolStripMenuItem item = child as ToolStripMenuItem;
-            if (item == null || item.Tag == null) continue;
-            item.Checked = Convert.ToInt32(item.Tag, System.Globalization.CultureInfo.InvariantCulture) == seconds;
+            using (Process process = Process.GetProcessById((int)processId))
+                return matchesProcessName(process.ProcessName);
+        }
+        catch { return false; }
+    }
+
+    private static bool TryGetBounds(IntPtr window, out Rect bounds)
+    {
+        if (DwmGetWindowAttribute(window, DwmwaExtendedFrameBounds, out bounds, Marshal.SizeOf(typeof(Rect))) == 0 &&
+            bounds.Right > bounds.Left && bounds.Bottom > bounds.Top)
+            return true;
+        return GetWindowRect(window, out bounds);
+    }
+
+    private void PositionForWindow(IntPtr root)
+    {
+        Rect bounds;
+        if (!TryGetBounds(root, out bounds))
+        {
+            HideOverlay();
+            return;
+        }
+
+        uint dpi;
+        try { dpi = GetDpiForWindow(root); } catch { dpi = 96; }
+        if (dpi == 0) dpi = 96;
+        double scale = dpi / 96.0;
+        int height = (int)Math.Round(26 * scale);
+        Size measured = TextRenderer.MeasureText(label.Text ?? String.Empty, label.Font);
+        int buttons = (int)Math.Round(RightReservePx * scale);
+        int availableWidth = Math.Max((int)Math.Round(170 * scale), bounds.Right - bounds.Left - buttons - (int)Math.Round(60 * scale));
+        int preferredWidth = measured.Width + (int)Math.Round(24 * scale);
+        int width = Math.Max((int)Math.Round(170 * scale), Math.Min(availableWidth, preferredWidth));
+        int x = bounds.Right - buttons - width - (int)Math.Round(8 * scale);
+        int y = bounds.Top + (int)Math.Round(4 * scale);
+
+        if (!IsHandleCreated)
+        {
+            IntPtr created = Handle;
+        }
+
+        if (ownedWindow != root)
+        {
+            SetOwner(Handle, root);
+            ownedWindow = root;
+        }
+
+        bool changed = !Visible || x != lastX || y != lastY || width != lastW || height != lastH;
+        if (!Visible)
+        {
+            allowVisible = true;
+            Show();
+            allowVisible = false;
+            changed = true;
+        }
+
+        if (changed)
+        {
+            lastX = x;
+            lastY = y;
+            lastW = width;
+            lastH = height;
+            SetWindowPos(Handle, IntPtr.Zero, x, y, width, height, SwpNoActivate | SwpNoZOrder | SwpShowWindow);
         }
     }
 
-    private static string ShortTrayText(string text)
+    private void HideOverlay()
     {
-        if (String.IsNullOrEmpty(text)) return "Codex Quota Local";
-        return text.Length <= 63 ? text : text.Substring(0, 63);
-    }
-
-    private static string InitialQuotaText(QuotaReadMode mode)
-    {
-        if (mode == QuotaReadMode.OfflineOnly) return "Quota: local logs...";
-        if (mode == QuotaReadMode.LiveFirst) return "Quota: live sync...";
-        return "Quota: local logs, then live...";
-    }
-
-    private static string QuotaModeText(QuotaReadMode mode)
-    {
-        if (mode == QuotaReadMode.OfflineOnly) return "offline only";
-        if (mode == QuotaReadMode.LiveFirst) return "live first";
-        return "auto";
-    }
-
-    private static string FormatQuotaMenuText(QuotaSnapshot snapshot, QuotaReadMode mode)
-    {
-        if (snapshot != null && snapshot.Source != null)
-            return "Quota source: " + snapshot.Source;
-        if (QuotaReader.LastDiagnostic != "not started")
-            return "Quota unavailable: " + QuotaReader.LastDiagnostic;
-        if (mode == QuotaReadMode.Auto)
-            return "Quota mode: auto (logs, then live fallback)";
-        return "Quota mode: " + QuotaModeText(mode);
-    }
-
-    private static string FormatRadarMenuText(RadarSnapshot radar)
-    {
-        if (radar == null) return "Reset radar: waiting";
-        return "Reset radar 24h: " + FormatRadarValues(radar) + " (oracle/signal/watch)";
-    }
-
-    private static string FormatSnapshot(QuotaSnapshot snapshot, RadarSnapshot radar, bool showBalance)
-    {
-        List<string> output = new List<string>();
-        if (!QuotaFreshness.IsCurrent(snapshot, UnixTime.Now())) output.Add("Quota: -- (stale/unavailable)");
-        else output.Add(FormatQuota(snapshot));
-
-        if (showBalance)
-            output.Add(FormatCreditBalance(snapshot));
-
-        if (radar != null)
+        if (ownedWindow != IntPtr.Zero && IsHandleCreated)
         {
-            output.Add("Radar 24h " + FormatRadarValues(radar));
+            SetOwner(Handle, IntPtr.Zero);
+            ownedWindow = IntPtr.Zero;
         }
-
-        return String.Join("  |  ", output.ToArray());
+        if (Visible)
+        {
+            Hide();
+        }
     }
 
+    private static void SetOwner(IntPtr hwnd, IntPtr owner)
+    {
+        if (IntPtr.Size == 8) SetWindowLongPtr64(hwnd, GwlHwndParent, owner);
+        else SetWindowLongPtr32(hwnd, GwlHwndParent, owner);
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct Rect
+    {
+        public int Left;
+        public int Top;
+        public int Right;
+        public int Bottom;
+    }
+}
+
+internal static class QuotaOverlayForm
+{
     internal static string FormatCreditBalance(QuotaSnapshot snapshot)
     {
         if (snapshot == null) return "Credits --";
         if (snapshot.CreditsUnlimited) return "Credits unlimited";
         if (!snapshot.CreditBalanceAvailable) return "Credits --";
-        return "Credits " + snapshot.CreditBalance.ToString("0.##", System.Globalization.CultureInfo.InvariantCulture);
+        return "Credits " + snapshot.CreditBalance.ToString("0.##", CultureInfo.InvariantCulture);
     }
 
-    private static string FormatRadarValues(RadarSnapshot radar)
+    internal static string FormatCodexSnapshot(QuotaSnapshot snapshot, RadarSnapshot radar, bool showBalance, long nowUnix)
+    {
+        List<string> output = new List<string>();
+        if (!QuotaFreshness.IsCurrent(snapshot, nowUnix)) output.Add("Quota: -- (stale/unavailable)");
+        else output.Add(FormatCodexQuota(snapshot));
+
+        if (showBalance)
+            output.Add(FormatCreditBalance(snapshot));
+
+        if (radar != null)
+            output.Add("Radar 24h " + FormatRadarValues(radar));
+
+        return String.Join("  |  ", output.ToArray());
+    }
+
+    internal static string FormatAntigravitySnapshot(AntigravityQuotaSnapshot snapshot, bool showCountdown, bool showBalance, DateTime nowLocal)
+    {
+        if (snapshot == null || snapshot.Pools.Count == 0)
+            return "Antigravity: -- (unavailable)";
+
+        List<string> parts = new List<string>();
+        foreach (AntigravityPoolQuota pool in snapshot.Pools)
+        {
+            string value = FormatPercent(pool.RemainingPercent);
+            string part = pool.DisplayName + " " + value + "%";
+            if (pool.ResetAtUnix > 0)
+            {
+                DateTime resetLocal = UnixTime.ToLocal(pool.ResetAtUnix);
+                string timeText = FormatResetTime(resetLocal, nowLocal);
+                if (showCountdown)
+                {
+                    string countdown = FormatCountdown(resetLocal, nowLocal);
+                    part += String.IsNullOrEmpty(countdown) ? (" -> " + timeText) : (" (" + countdown + " -> " + timeText + ")");
+                }
+                else
+                {
+                    part += " -> " + timeText;
+                }
+            }
+            parts.Add(part);
+        }
+
+        if (showBalance && snapshot.CreditBalanceAvailable)
+            parts.Add("Credits " + snapshot.CreditBalance.ToString("0.##", CultureInfo.InvariantCulture));
+
+        return String.Join("  |  ", parts.ToArray());
+    }
+
+    internal static string FormatRadarValues(RadarSnapshot radar)
     {
         string[] names = new string[] { "oracle", "signal", "watch" };
         List<string> values = new List<string>();
@@ -1233,73 +1629,525 @@ internal sealed class QuotaOverlayForm : Form
         return null;
     }
 
-    private static string FormatQuota(QuotaSnapshot snapshot)
+    internal static string FormatCodexQuota(QuotaSnapshot snapshot)
     {
         List<string> parts = new List<string>();
+        DateTime nowLocal = DateTime.Now;
         foreach (QuotaWindow window in snapshot.Windows)
         {
             double remaining = Math.Max(0, 100 - window.UsedPercent);
-            string value = Math.Abs(remaining - Math.Round(remaining)) < 0.05
-                ? Math.Round(remaining).ToString("0")
-                : remaining.ToString("0.0");
-            string part = FormatDuration(window.WindowMinutes) + " " + value + "%";
+            string part = FormatDuration(window.WindowMinutes) + " " + FormatPercent(remaining) + "%";
             if (window.ResetAtUnix > 0)
-                part += " -> " + FormatResetTime(UnixTime.ToLocal(window.ResetAtUnix));
+                part += " -> " + FormatResetTime(UnixTime.ToLocal(window.ResetAtUnix), nowLocal);
             parts.Add(part);
         }
         return String.Join("  |  ", parts.ToArray());
     }
 
-    private static string FormatResetTime(DateTime resetAt)
+    internal static string FormatPercent(double value)
     {
-        return resetAt.Date == DateTime.Now.Date
-            ? resetAt.ToString("HH:mm")
-            : resetAt.ToString("M/d HH:mm");
+        return Math.Abs(value - Math.Round(value)) < 0.05
+            ? Math.Round(value).ToString("0", CultureInfo.InvariantCulture)
+            : value.ToString("0.0", CultureInfo.InvariantCulture);
     }
 
-    private static string FormatDuration(int minutes)
+    internal static string FormatResetTime(DateTime resetAt, DateTime nowLocal)
+    {
+        return resetAt.Date == nowLocal.Date
+            ? resetAt.ToString("HH:mm", CultureInfo.InvariantCulture)
+            : resetAt.ToString("M/d HH:mm", CultureInfo.InvariantCulture);
+    }
+
+    internal static string FormatCountdown(DateTime resetAt, DateTime nowLocal)
+    {
+        TimeSpan remaining = resetAt - nowLocal;
+        if (remaining.TotalSeconds <= 0) return "now";
+        if (remaining.TotalDays >= 1.0)
+            return remaining.Hours > 0 ? (remaining.Days + "d" + remaining.Hours + "h") : (remaining.Days + "d");
+        if (remaining.TotalHours >= 1.0)
+            return ((int)remaining.TotalHours) + "h" + remaining.Minutes.ToString("00", CultureInfo.InvariantCulture) + "m";
+        return Math.Max(1, (int)Math.Ceiling(remaining.TotalMinutes)).ToString(CultureInfo.InvariantCulture) + "m";
+    }
+
+    internal static string FormatDuration(int minutes)
     {
         if (minutes == 10080) return "W";
-        if (minutes > 0 && minutes % 1440 == 0) return (minutes / 1440).ToString() + "d";
-        if (minutes > 0 && minutes % 60 == 0) return (minutes / 60).ToString() + "h";
-        return minutes.ToString() + "m";
+        if (minutes > 0 && minutes % 1440 == 0) return (minutes / 1440).ToString(CultureInfo.InvariantCulture) + "d";
+        if (minutes > 0 && minutes % 60 == 0) return (minutes / 60).ToString(CultureInfo.InvariantCulture) + "h";
+        return minutes.ToString(CultureInfo.InvariantCulture) + "m";
+    }
+}
+
+internal sealed class UnifiedFollowerContext : ApplicationContext
+{
+    private QuotaReadMode quotaMode;
+    private bool radarMode;
+    private bool balanceMode;
+    private bool followCodex;
+    private bool followAntigravity;
+    private bool antigravityCountdown = true;
+    private readonly bool exitWithCodex;
+    private bool codexHostSeen;
+    private int codexMissingSeconds;
+    private int quotaIntervalSeconds;
+    private int radarIntervalSeconds;
+
+    private readonly WindowAttachmentOverlay codexOverlay;
+    private readonly WindowAttachmentOverlay antigravityOverlay;
+    private readonly ContextMenuStrip menu;
+    private readonly NotifyIcon trayIcon;
+    private readonly System.Windows.Forms.Timer trackTimer;
+    private readonly System.Windows.Forms.Timer pollTimer;
+
+    private readonly ToolStripMenuItem refreshItem;
+    private readonly ToolStripMenuItem codexStatusItem;
+    private readonly ToolStripMenuItem antigravityStatusItem;
+    private readonly ToolStripMenuItem followCodexItem;
+    private readonly ToolStripMenuItem followAntigravityItem;
+    private readonly ToolStripMenuItem antigravityCountdownItem;
+    private readonly ToolStripMenuItem antigravityOffsetMenu;
+    private readonly ToolStripMenuItem quotaModeMenu;
+    private readonly ToolStripMenuItem quotaAutoItem;
+    private readonly ToolStripMenuItem quotaOfflineOnlyItem;
+    private readonly ToolStripMenuItem quotaLiveFirstItem;
+    private readonly ToolStripMenuItem radarItem;
+    private readonly ToolStripMenuItem balanceItem;
+    private readonly ToolStripMenuItem quotaRefreshMenu;
+    private readonly ToolStripMenuItem radarRefreshMenu;
+
+    private int refreshInProgress;
+    private int quotaCountdown;
+    private int radarCountdown;
+    private QuotaSnapshot latestCodex;
+    private RadarSnapshot latestRadar;
+    private AntigravityQuotaSnapshot latestAntigravity;
+
+    public UnifiedFollowerContext(
+        QuotaReadMode mode,
+        bool radar,
+        bool balance,
+        int quotaInterval,
+        int radarInterval,
+        bool enableCodex,
+        bool enableAntigravity,
+        bool exitWhenCodexCloses,
+        bool followerLabel)
+    {
+        quotaMode = mode;
+        radarMode = radar;
+        balanceMode = balance && mode != QuotaReadMode.OfflineOnly;
+        followCodex = enableCodex;
+        followAntigravity = enableAntigravity;
+        exitWithCodex = exitWhenCodexCloses;
+        quotaIntervalSeconds = Math.Max(2, quotaInterval);
+        radarIntervalSeconds = Math.Max(30, radarInterval);
+
+        codexOverlay = new WindowAttachmentOverlay(CodexHost.IsHostProcessName, 142, InitialCodexText(quotaMode));
+        codexOverlay.EnabledByUser = followCodex;
+
+        antigravityOverlay = new WindowAttachmentOverlay(AntigravityHost.IsHostProcessName, 210, "Antigravity: local sync...");
+        antigravityOverlay.EnabledByUser = followAntigravity;
+
+        menu = new ContextMenuStrip();
+        refreshItem = new ToolStripMenuItem("Refresh now");
+        refreshItem.Click += delegate { RefreshData(true); };
+
+        codexStatusItem = new ToolStripMenuItem("Codex: waiting");
+        codexStatusItem.Enabled = false;
+
+        antigravityStatusItem = new ToolStripMenuItem("Antigravity: waiting");
+        antigravityStatusItem.Enabled = false;
+
+        followCodexItem = new ToolStripMenuItem("Follow Codex / ChatGPT");
+        followCodexItem.Click += delegate
+        {
+            followCodex = !followCodex;
+            codexOverlay.EnabledByUser = followCodex;
+            codexOverlay.TrackWindow();
+            UpdateMenuState();
+            if (followCodex) RefreshData(true);
+        };
+
+        followAntigravityItem = new ToolStripMenuItem("Follow Antigravity");
+        followAntigravityItem.Click += delegate
+        {
+            followAntigravity = !followAntigravity;
+            antigravityOverlay.EnabledByUser = followAntigravity;
+            antigravityOverlay.TrackWindow();
+            UpdateMenuState();
+            if (followAntigravity) RefreshData(true);
+        };
+
+        antigravityCountdownItem = new ToolStripMenuItem("Antigravity countdown: on");
+        antigravityCountdownItem.Click += delegate
+        {
+            antigravityCountdown = !antigravityCountdown;
+            ApplyOverlayTexts();
+            UpdateMenuState();
+        };
+
+        antigravityOffsetMenu = new ToolStripMenuItem("Antigravity titlebar offset");
+        AddOffsetItem(antigravityOffsetMenu, "Compact (142 px)", 142);
+        AddOffsetItem(antigravityOffsetMenu, "Default (210 px)", 210);
+        AddOffsetItem(antigravityOffsetMenu, "Wide (290 px)", 290);
+
+        quotaModeMenu = new ToolStripMenuItem("Codex quota mode");
+        quotaAutoItem = new ToolStripMenuItem("Auto: logs, then live");
+        quotaAutoItem.Click += delegate { SetQuotaMode(QuotaReadMode.Auto); };
+        quotaOfflineOnlyItem = new ToolStripMenuItem("Offline only");
+        quotaOfflineOnlyItem.Click += delegate { SetQuotaMode(QuotaReadMode.OfflineOnly); };
+        quotaLiveFirstItem = new ToolStripMenuItem("Live first");
+        quotaLiveFirstItem.Click += delegate { SetQuotaMode(QuotaReadMode.LiveFirst); };
+        quotaModeMenu.DropDownItems.Add(quotaAutoItem);
+        quotaModeMenu.DropDownItems.Add(quotaOfflineOnlyItem);
+        quotaModeMenu.DropDownItems.Add(quotaLiveFirstItem);
+
+        radarItem = new ToolStripMenuItem("Reset radar: off");
+        radarItem.Click += delegate { SetRadarMode(!radarMode); };
+
+        balanceItem = new ToolStripMenuItem("Credit balance: off");
+        balanceItem.Click += delegate { SetBalanceMode(!balanceMode); };
+
+        quotaRefreshMenu = new ToolStripMenuItem("Quota refresh");
+        AddIntervalItem(quotaRefreshMenu, "5 seconds", 5, true);
+        AddIntervalItem(quotaRefreshMenu, "10 seconds", 10, true);
+        AddIntervalItem(quotaRefreshMenu, "30 seconds", 30, true);
+        AddIntervalItem(quotaRefreshMenu, "1 minute", 60, true);
+
+        radarRefreshMenu = new ToolStripMenuItem("Radar refresh");
+        AddIntervalItem(radarRefreshMenu, "1 minute", 60, false);
+        AddIntervalItem(radarRefreshMenu, "5 minutes", 300, false);
+        AddIntervalItem(radarRefreshMenu, "10 minutes", 600, false);
+        AddIntervalItem(radarRefreshMenu, "30 minutes", 1800, false);
+
+        ToolStripMenuItem exitItem = new ToolStripMenuItem(followerLabel ? "Exit follower" : "Exit");
+        exitItem.Click += delegate { ExitThread(); };
+
+        menu.Items.Add(refreshItem);
+        menu.Items.Add(codexStatusItem);
+        menu.Items.Add(antigravityStatusItem);
+        menu.Items.Add(new ToolStripSeparator());
+        menu.Items.Add(followCodexItem);
+        menu.Items.Add(followAntigravityItem);
+        menu.Items.Add(antigravityCountdownItem);
+        menu.Items.Add(antigravityOffsetMenu);
+        menu.Items.Add(new ToolStripSeparator());
+        menu.Items.Add(quotaModeMenu);
+        menu.Items.Add(radarItem);
+        menu.Items.Add(balanceItem);
+        menu.Items.Add(quotaRefreshMenu);
+        menu.Items.Add(radarRefreshMenu);
+        menu.Items.Add(new ToolStripSeparator());
+        menu.Items.Add(exitItem);
+
+        trayIcon = new NotifyIcon();
+        trayIcon.Icon = SystemIcons.Information;
+        trayIcon.Text = "Codex Quota Local";
+        trayIcon.ContextMenuStrip = menu;
+        trayIcon.Visible = true;
+        trayIcon.DoubleClick += delegate { RefreshData(true); };
+
+        UpdateMenuState();
+
+        IntPtr h1 = codexOverlay.Handle;
+        IntPtr h2 = antigravityOverlay.Handle;
+
+        trackTimer = new System.Windows.Forms.Timer();
+        trackTimer.Interval = 150;
+        trackTimer.Tick += delegate
+        {
+            codexOverlay.TrackWindow();
+            antigravityOverlay.TrackWindow();
+        };
+        trackTimer.Start();
+
+        pollTimer = new System.Windows.Forms.Timer();
+        pollTimer.Interval = 1000;
+        pollTimer.Tick += OnPollTick;
+        pollTimer.Start();
+
+        quotaCountdown = 0;
+        radarCountdown = 0;
+        RefreshData(true);
     }
 
-    private void TrackCodexWindow()
+    protected override void ExitThreadCore()
     {
-        IntPtr foreground = GetForegroundWindow();
-        if (foreground != IntPtr.Zero)
-        {
-            IntPtr root = GetAncestor(foreground, GaRoot);
-            if (root == IntPtr.Zero) root = foreground;
-            if (IsChatGptWindow(root) && !IsIconic(root))
-            {
-                trackedWindow = root;
-                PositionForWindow(root);
-                return;
-            }
-        }
+        trackTimer.Stop();
+        pollTimer.Stop();
+        trackTimer.Dispose();
+        pollTimer.Dispose();
+        if (!codexOverlay.IsDisposed) codexOverlay.Close();
+        if (!antigravityOverlay.IsDisposed) antigravityOverlay.Close();
+        trayIcon.Visible = false;
+        trayIcon.Dispose();
+        menu.Dispose();
+        base.ExitThreadCore();
+    }
 
-        if (trackedWindow != IntPtr.Zero && IsWindow(trackedWindow) && IsChatGptWindow(trackedWindow) && !IsIconic(trackedWindow))
+    private void OnPollTick(object sender, EventArgs e)
+    {
+        if (ShouldExitWithCodex())
         {
-            PositionForWindow(trackedWindow);
+            ExitThread();
             return;
         }
 
-        trackedWindow = IntPtr.Zero;
-        Hide();
+        if (latestCodex != null && !QuotaFreshness.IsCurrent(latestCodex, UnixTime.Now()))
+        {
+            latestCodex = null;
+            ApplyOverlayTexts();
+            UpdateMenuState();
+            quotaCountdown = 0;
+        }
+
+        if (quotaCountdown > 0) quotaCountdown--;
+        if (radarMode && radarCountdown > 0) radarCountdown--;
+
+        if (quotaCountdown <= 0 || (radarMode && radarCountdown <= 0))
+            RefreshData(false);
     }
 
-    private static bool IsChatGptWindow(IntPtr window)
+    private void RefreshData(bool force)
     {
-        uint processId;
-        GetWindowThreadProcessId(window, out processId);
-        try
+        if (Interlocked.Exchange(ref refreshInProgress, 1) != 0) return;
+
+        bool codexActive = followCodex && (force || CodexHost.IsRunning() || latestCodex == null);
+        bool agyActive = followAntigravity && (force || AntigravityHost.IsRunning());
+
+        bool readCodex = codexActive && (force || quotaCountdown <= 0);
+        bool readAgy = agyActive && (force || quotaCountdown <= 0);
+        bool readRadar = followCodex && radarMode && (force || CodexHost.IsRunning() || latestRadar == null) && (force || radarCountdown <= 0);
+
+        if (!readCodex && !readAgy && !readRadar)
         {
-            string processName = Process.GetProcessById((int)processId).ProcessName;
-            return CodexHost.IsHostProcessName(processName);
+            quotaCountdown = quotaIntervalSeconds;
+            if (radarMode && radarCountdown <= 0) radarCountdown = radarIntervalSeconds;
+            UpdateMenuState();
+            Interlocked.Exchange(ref refreshInProgress, 0);
+            return;
         }
-        catch { return false; }
+
+        QuotaReadMode readMode = quotaMode;
+        bool readBalanceEnabled = balanceMode;
+        bool readRadarEnabled = radarMode;
+
+        ThreadPool.QueueUserWorkItem(delegate
+        {
+            QuotaSnapshot codexSnap = readCodex ? QuotaReader.Read(readMode, readBalanceEnabled) : latestCodex;
+            AntigravityQuotaSnapshot agySnap = readAgy ? AntigravityQuotaReader.Read() : latestAntigravity;
+            RadarSnapshot radarSnap = readRadar ? RadarReader.Read() : latestRadar;
+
+            try
+            {
+                if (!codexOverlay.IsDisposed && codexOverlay.IsHandleCreated)
+                {
+                    codexOverlay.BeginInvoke((MethodInvoker)delegate
+                    {
+                        if (codexOverlay.IsDisposed)
+                        {
+                            Interlocked.Exchange(ref refreshInProgress, 0);
+                            return;
+                        }
+                        if (readMode != quotaMode || readBalanceEnabled != balanceMode)
+                        {
+                            Interlocked.Exchange(ref refreshInProgress, 0);
+                            quotaCountdown = 0;
+                            RefreshData(false);
+                            return;
+                        }
+                        if (!radarMode) radarSnap = null;
+                        latestCodex = codexSnap;
+                        latestAntigravity = agySnap;
+                        latestRadar = radarSnap;
+                        ApplyOverlayTexts();
+                        UpdateMenuState();
+                        if (readCodex || readAgy) quotaCountdown = quotaIntervalSeconds;
+                        if (readRadar && readRadarEnabled) radarCountdown = radarSnap == null ? 60 : radarIntervalSeconds;
+                        Interlocked.Exchange(ref refreshInProgress, 0);
+                    });
+                }
+                else
+                {
+                    Interlocked.Exchange(ref refreshInProgress, 0);
+                }
+            }
+            catch
+            {
+                Interlocked.Exchange(ref refreshInProgress, 0);
+            }
+        });
+    }
+
+    private void ApplyOverlayTexts()
+    {
+        if (followCodex)
+            codexOverlay.OverlayText = QuotaOverlayForm.FormatCodexSnapshot(latestCodex, latestRadar, balanceMode, UnixTime.Now());
+
+        if (followAntigravity)
+            antigravityOverlay.OverlayText = QuotaOverlayForm.FormatAntigravitySnapshot(latestAntigravity, antigravityCountdown, balanceMode, DateTime.Now);
+
+        trayIcon.Text = ShortTrayText(BuildTraySummary());
+    }
+
+    private string BuildTraySummary()
+    {
+        List<string> parts = new List<string>();
+        if (followCodex)
+        {
+            if (latestCodex != null && latestCodex.Windows.Count > 0)
+                parts.Add("C " + QuotaOverlayForm.FormatPercent(Math.Max(0, 100 - latestCodex.Windows[0].UsedPercent)) + "%");
+            else
+                parts.Add("C " + (CodexHost.IsRunning() ? "--" : "idle"));
+        }
+        if (followAntigravity)
+        {
+            if (latestAntigravity != null && latestAntigravity.Pools.Count > 0)
+                parts.Add("A " + QuotaOverlayForm.FormatPercent(latestAntigravity.Pools[0].RemainingPercent) + "%");
+            else
+                parts.Add("A " + (AntigravityHost.IsRunning() ? "--" : "idle"));
+        }
+        return parts.Count == 0 ? "Codex Quota Local" : ("Quota (" + String.Join(" | ", parts.ToArray()) + ")");
+    }
+
+    private void SetQuotaMode(QuotaReadMode mode)
+    {
+        if (quotaMode == mode) return;
+        quotaMode = mode;
+        if (quotaMode == QuotaReadMode.OfflineOnly) balanceMode = false;
+        quotaCountdown = 0;
+        latestCodex = null;
+        codexOverlay.OverlayText = InitialCodexText(quotaMode);
+        UpdateMenuState();
+        RefreshData(true);
+    }
+
+    private void SetRadarMode(bool enabled)
+    {
+        if (radarMode == enabled) return;
+        radarMode = enabled;
+        radarCountdown = 0;
+        if (!radarMode) latestRadar = null;
+        ApplyOverlayTexts();
+        UpdateMenuState();
+        if (radarMode) RefreshData(true);
+    }
+
+    private void SetBalanceMode(bool enabled)
+    {
+        if (quotaMode == QuotaReadMode.OfflineOnly || balanceMode == enabled) return;
+        balanceMode = enabled;
+        quotaCountdown = 0;
+        latestCodex = null;
+        codexOverlay.OverlayText = InitialCodexText(quotaMode);
+        ApplyOverlayTexts();
+        UpdateMenuState();
+        RefreshData(true);
+    }
+
+    private void SetQuotaInterval(int seconds)
+    {
+        quotaIntervalSeconds = Math.Max(2, seconds);
+        quotaCountdown = 0;
+        UpdateMenuState();
+        RefreshData(false);
+    }
+
+    private void SetRadarInterval(int seconds)
+    {
+        radarIntervalSeconds = Math.Max(30, seconds);
+        radarCountdown = 0;
+        UpdateMenuState();
+        if (radarMode) RefreshData(false);
+    }
+
+    private void AddIntervalItem(ToolStripMenuItem parent, string text, int seconds, bool quota)
+    {
+        ToolStripMenuItem item = new ToolStripMenuItem(text);
+        item.Tag = seconds;
+        item.Click += delegate
+        {
+            if (quota) SetQuotaInterval(seconds);
+            else SetRadarInterval(seconds);
+        };
+        parent.DropDownItems.Add(item);
+    }
+
+    private void AddOffsetItem(ToolStripMenuItem parent, string text, int pixels)
+    {
+        ToolStripMenuItem item = new ToolStripMenuItem(text);
+        item.Tag = pixels;
+        item.Click += delegate
+        {
+            antigravityOverlay.RightReservePx = pixels;
+            antigravityOverlay.TrackWindow();
+            UpdateMenuState();
+        };
+        parent.DropDownItems.Add(item);
+    }
+
+    private void UpdateMenuState()
+    {
+        codexStatusItem.Text = FormatCodexMenuText();
+        antigravityStatusItem.Text = FormatAntigravityMenuText();
+
+        followCodexItem.Checked = followCodex;
+        followAntigravityItem.Checked = followAntigravity;
+        antigravityCountdownItem.Enabled = followAntigravity;
+        antigravityCountdownItem.Checked = antigravityCountdown;
+        antigravityCountdownItem.Text = antigravityCountdown ? "Antigravity countdown: on" : "Antigravity countdown: off";
+        antigravityOffsetMenu.Enabled = followAntigravity;
+        SetTagChecks(antigravityOffsetMenu, antigravityOverlay.RightReservePx);
+
+        quotaAutoItem.Checked = quotaMode == QuotaReadMode.Auto;
+        quotaOfflineOnlyItem.Checked = quotaMode == QuotaReadMode.OfflineOnly;
+        quotaLiveFirstItem.Checked = quotaMode == QuotaReadMode.LiveFirst;
+        radarItem.Checked = radarMode;
+        radarItem.Text = radarMode
+            ? (latestRadar == null ? "Reset radar: waiting" : ("Reset radar 24h: " + QuotaOverlayForm.FormatRadarValues(latestRadar) + " (oracle/signal/watch)"))
+            : "Reset radar: off";
+        balanceItem.Enabled = quotaMode != QuotaReadMode.OfflineOnly;
+        balanceItem.Checked = balanceMode;
+        balanceItem.Text = balanceMode ? "Credit balance: on" : "Credit balance: off";
+        SetTagChecks(quotaRefreshMenu, quotaIntervalSeconds);
+        SetTagChecks(radarRefreshMenu, radarIntervalSeconds);
+    }
+
+    private string FormatCodexMenuText()
+    {
+        if (!followCodex) return "Codex: disabled";
+        if (latestCodex != null && latestCodex.Source != null)
+            return "Codex source: " + latestCodex.Source;
+        if (!CodexHost.IsRunning())
+            return "Codex: waiting for app";
+        if (QuotaReader.LastDiagnostic != "not started")
+            return "Codex unavailable: " + QuotaReader.LastDiagnostic;
+        return "Codex mode: " + QuotaModeText(quotaMode);
+    }
+
+    private string FormatAntigravityMenuText()
+    {
+        if (!followAntigravity) return "Antigravity: disabled";
+        if (latestAntigravity != null && latestAntigravity.Pools.Count > 0)
+        {
+            string tier = String.IsNullOrWhiteSpace(latestAntigravity.TierName) ? "local" : latestAntigravity.TierName;
+            return "Antigravity: " + tier + " (" + latestAntigravity.Pools.Count + " pools)";
+        }
+        if (!AntigravityHost.IsRunning())
+            return "Antigravity: waiting for app";
+        if (AntigravityQuotaReader.LastDiagnostic != "not started")
+            return "Antigravity: " + AntigravityQuotaReader.LastDiagnostic;
+        return "Antigravity: local daemon";
+    }
+
+    private static void SetTagChecks(ToolStripMenuItem parent, int expected)
+    {
+        foreach (ToolStripItem child in parent.DropDownItems)
+        {
+            ToolStripMenuItem item = child as ToolStripMenuItem;
+            if (item == null || item.Tag == null) continue;
+            item.Checked = Convert.ToInt32(item.Tag, CultureInfo.InvariantCulture) == expected;
+        }
     }
 
     private bool ShouldExitWithCodex()
@@ -1307,62 +2155,33 @@ internal sealed class QuotaOverlayForm : Form
         if (!exitWithCodex) return false;
         if (CodexHost.IsRunning())
         {
-            hostSeen = true;
-            hostMissingSeconds = 0;
+            codexHostSeen = true;
+            codexMissingSeconds = 0;
             return false;
         }
-
-        if (!hostSeen) return false;
-        hostMissingSeconds++;
-        return hostMissingSeconds >= 5;
+        if (!codexHostSeen) return false;
+        codexMissingSeconds++;
+        return codexMissingSeconds >= 5;
     }
 
-    private void PositionForWindow(IntPtr root)
+    private static string ShortTrayText(string text)
     {
-        Rect bounds;
-        if (DwmGetWindowAttribute(root, DwmwaExtendedFrameBounds, out bounds, Marshal.SizeOf(typeof(Rect))) != 0 &&
-            !GetWindowRect(root, out bounds))
-        {
-            Hide();
-            return;
-        }
-
-        uint dpi;
-        try { dpi = GetDpiForWindow(root); } catch { dpi = 96; }
-        if (dpi == 0) dpi = 96;
-        double scale = dpi / 96.0;
-        int height = (int)Math.Round(26 * scale);
-        Size measured = TextRenderer.MeasureText(label.Text ?? String.Empty, label.Font);
-        int availableWidth = Math.Max((int)Math.Round(170 * scale), bounds.Right - bounds.Left - (int)Math.Round(190 * scale));
-        int preferredWidth = measured.Width + (int)Math.Round(24 * scale);
-        int width = Math.Max((int)Math.Round(170 * scale), Math.Min(availableWidth, preferredWidth));
-        int buttons = (int)Math.Round(142 * scale);
-        int x = bounds.Right - buttons - width - (int)Math.Round(8 * scale);
-        int y = bounds.Top + (int)Math.Round(4 * scale);
-
-        if (ownedWindow != root)
-        {
-            if (IntPtr.Size == 8) SetWindowLongPtr64(Handle, GwlHwndParent, root);
-            else SetWindowLongPtr32(Handle, GwlHwndParent, root);
-            ownedWindow = root;
-        }
-
-        if (!Visible)
-        {
-            allowVisible = true;
-            Show();
-            allowVisible = false;
-        }
-        SetWindowPos(Handle, IntPtr.Zero, x, y, width, height, SwpNoActivate | SwpNoZOrder | SwpShowWindow);
+        if (String.IsNullOrEmpty(text)) return "Codex Quota Local";
+        return text.Length <= 63 ? text : text.Substring(0, 63);
     }
 
-    [StructLayout(LayoutKind.Sequential)]
-    private struct Rect
+    private static string InitialCodexText(QuotaReadMode mode)
     {
-        public int Left;
-        public int Top;
-        public int Right;
-        public int Bottom;
+        if (mode == QuotaReadMode.OfflineOnly) return "Quota: local logs...";
+        if (mode == QuotaReadMode.LiveFirst) return "Quota: live sync...";
+        return "Quota: local logs, then live...";
+    }
+
+    private static string QuotaModeText(QuotaReadMode mode)
+    {
+        if (mode == QuotaReadMode.OfflineOnly) return "offline only";
+        if (mode == QuotaReadMode.LiveFirst) return "live first";
+        return "auto";
     }
 }
 
@@ -1379,7 +2198,9 @@ internal static class Program
         bool radar = HasArg(args, "--radar");
         bool balance = HasArg(args, "--balance") && !offlineOnly;
         bool snapshot = HasArg(args, "--snapshot");
-        bool followCodex = HasArg(args, "--follow-codex");
+        bool followAll = HasArg(args, "--follow-all");
+        bool followCodexFlag = HasArg(args, "--follow-codex");
+        bool followAntigravityFlag = HasArg(args, "--follow-antigravity") || HasArg(args, "--antigravity");
         bool exitWithCodex = HasArg(args, "--exit-with-codex");
         int quotaInterval = IntArg(args, "--quota-interval-seconds", 10);
         int radarInterval = IntArg(args, "--radar-interval-minutes", 10) * 60;
@@ -1387,32 +2208,79 @@ internal static class Program
 
         if (snapshot)
         {
+            RunSnapshot(args, quotaMode, balance, radar);
+            return;
+        }
+
+        // Determine active targets:
+        // - If neither --follow-codex nor --follow-antigravity is specified (or --follow-all is set), enable both Codex and Antigravity!
+        // - If only --follow-codex is specified, start with Codex enabled (Antigravity can still be toggled on from the tray menu).
+        // - If only --follow-antigravity is specified, start with Antigravity enabled.
+        bool enableCodex = followAll || (!followCodexFlag && !followAntigravityFlag) || followCodexFlag;
+        bool enableAntigravity = followAll || (!followCodexFlag && !followAntigravityFlag) || followAntigravityFlag;
+        bool followerLabel = followAll || followCodexFlag || followAntigravityFlag;
+
+        string mutexName = "Local\\CodexQuotaLocalUnified";
+        bool ownsMutex;
+        using (Mutex mutex = new Mutex(true, mutexName, out ownsMutex))
+        {
+            if (!ownsMutex) return;
+            try { SetProcessDpiAwarenessContext(new IntPtr(-4)); } catch { }
+            Application.EnableVisualStyles();
+            Application.SetCompatibleTextRenderingDefault(false);
+            Application.Run(new UnifiedFollowerContext(
+                quotaMode,
+                radar,
+                balance,
+                quotaInterval,
+                radarInterval,
+                enableCodex,
+                enableAntigravity,
+                exitWithCodex,
+                followerLabel));
+        }
+    }
+
+    private static void RunSnapshot(string[] args, QuotaReadMode quotaMode, bool balance, bool radar)
+    {
+        bool includeAll = HasArg(args, "--all") || HasArg(args, "--follow-all");
+        bool onlyAntigravity = (HasArg(args, "--antigravity") || HasArg(args, "--follow-antigravity")) && !includeAll && !HasArg(args, "--follow-codex");
+        bool includeCodex = !onlyAntigravity;
+        bool includeAntigravity = includeAll || onlyAntigravity || HasArg(args, "--antigravity") || HasArg(args, "--follow-antigravity");
+
+        bool anySuccess = false;
+
+        if (includeCodex)
+        {
             QuotaSnapshot data = QuotaReader.Read(quotaMode, balance);
             if (data == null)
             {
                 Console.WriteLine("NO_DATA: " + QuotaReader.LastDiagnostic);
-                Environment.ExitCode = 2;
-                return;
             }
-            foreach (QuotaWindow window in data.Windows)
+            else
             {
-                Console.WriteLine("{0}: {1:0.#}% left, {2}, reset {3}",
-                    window.Name,
-                    100 - window.UsedPercent,
-                    FormatDuration(window.WindowMinutes),
-                    window.ResetAtUnix > 0 ? UnixTime.ToLocal(window.ResetAtUnix).ToString("yyyy-MM-dd HH:mm:ss") : "unknown");
+                anySuccess = true;
+                foreach (QuotaWindow window in data.Windows)
+                {
+                    Console.WriteLine("{0}: {1:0.#}% left, {2}, reset {3}",
+                        window.Name,
+                        100 - window.UsedPercent,
+                        FormatDuration(window.WindowMinutes),
+                        window.ResetAtUnix > 0 ? UnixTime.ToLocal(window.ResetAtUnix).ToString("yyyy-MM-dd HH:mm:ss") : "unknown");
+                }
+                Console.WriteLine("source: " + data.Source);
+                Console.WriteLine("observed_at: " + UnixTime.ToLocal(data.ObservedAtUnix).ToString("yyyy-MM-dd HH:mm:ss"));
+                Console.WriteLine("diagnostic: " + QuotaReader.LastDiagnostic);
+                if (balance)
+                {
+                    Console.WriteLine("credits_balance: " + (data.CreditsUnlimited
+                        ? "unlimited"
+                        : (data.CreditBalanceAvailable
+                            ? data.CreditBalance.ToString("0.##", CultureInfo.InvariantCulture)
+                            : "unavailable")));
+                }
             }
-            Console.WriteLine("source: " + data.Source);
-            Console.WriteLine("observed_at: " + UnixTime.ToLocal(data.ObservedAtUnix).ToString("yyyy-MM-dd HH:mm:ss"));
-            Console.WriteLine("diagnostic: " + QuotaReader.LastDiagnostic);
-            if (balance)
-            {
-                Console.WriteLine("credits_balance: " + (data.CreditsUnlimited
-                    ? "unlimited"
-                    : (data.CreditBalanceAvailable
-                        ? data.CreditBalance.ToString("0.##", System.Globalization.CultureInfo.InvariantCulture)
-                        : "unavailable")));
-            }
+
             if (radar)
             {
                 RadarSnapshot radarData = RadarReader.Read();
@@ -1435,47 +2303,42 @@ internal static class Program
                     Console.WriteLine("radar_diagnostic: " + RadarReader.LastDiagnostic);
                 }
             }
-            return;
         }
 
-        if (followCodex)
+        if (includeAntigravity)
         {
-            RunCodexFollower(args);
-            return;
+            if (includeCodex) Console.WriteLine();
+            AntigravityQuotaSnapshot agy = AntigravityQuotaReader.Read();
+            if (agy == null || agy.Pools.Count == 0)
+            {
+                Console.WriteLine("antigravity: NO_DATA: " + AntigravityQuotaReader.LastDiagnostic);
+            }
+            else
+            {
+                anySuccess = true;
+                if (!String.IsNullOrWhiteSpace(agy.TierName))
+                    Console.WriteLine("antigravity_tier: " + agy.TierName);
+                foreach (AntigravityPoolQuota pool in agy.Pools)
+                {
+                    Console.WriteLine("antigravity_pool_{0}: {1:0.#}% left, models {2}, reset {3}",
+                        pool.DisplayName.ToLowerInvariant().Replace(' ', '_'),
+                        pool.RemainingPercent,
+                        pool.ModelCount,
+                        pool.ResetAtUnix > 0 ? UnixTime.ToLocal(pool.ResetAtUnix).ToString("yyyy-MM-dd HH:mm:ss") : "unknown");
+                }
+                if (balance && agy.CreditBalanceAvailable)
+                {
+                    Console.WriteLine("antigravity_credits_balance: " + agy.CreditBalance.ToString("0.##", CultureInfo.InvariantCulture));
+                }
+                Console.WriteLine("antigravity_observed_at: " + UnixTime.ToLocal(agy.ObservedAtUnix).ToString("yyyy-MM-dd HH:mm:ss"));
+                Console.WriteLine("antigravity_diagnostic: " + AntigravityQuotaReader.LastDiagnostic);
+            }
         }
 
-        bool ownsMutex;
-        using (Mutex mutex = new Mutex(true, "Local\\CodexQuotaLocal" + quotaMode.ToString() + (radar ? "Radar" : "") + (balance ? "Balance" : ""), out ownsMutex))
+        if (!anySuccess)
         {
-            if (!ownsMutex) return;
-            try { SetProcessDpiAwarenessContext(new IntPtr(-4)); } catch { }
-            Application.EnableVisualStyles();
-            Application.SetCompatibleTextRenderingDefault(false);
-            Application.Run(new QuotaOverlayForm(quotaMode, radar, balance, quotaInterval, radarInterval, exitWithCodex));
+            Environment.ExitCode = 2;
         }
-    }
-
-    private static void RunCodexFollower(string[] args)
-    {
-        bool ownsMutex;
-        using (Mutex mutex = new Mutex(true, "Local\\CodexQuotaLocalFollower" + (HasArg(args, "--radar") ? "Radar" : ""), out ownsMutex))
-        {
-            if (!ownsMutex) return;
-            try { SetProcessDpiAwarenessContext(new IntPtr(-4)); } catch { }
-            Application.EnableVisualStyles();
-            Application.SetCompatibleTextRenderingDefault(false);
-            Application.Run(new CodexFollowerContext(args));
-        }
-    }
-
-    public static QuotaOverlayForm CreateFollowerOverlay(string[] args, Action exitFollower)
-    {
-        bool offlineOnly = HasArg(args, "--offline-only");
-        QuotaReadMode mode = offlineOnly ? QuotaReadMode.OfflineOnly :
-            (HasArg(args, "--live") ? QuotaReadMode.LiveFirst : QuotaReadMode.Auto);
-        return new QuotaOverlayForm(mode, HasArg(args, "--radar"), HasArg(args, "--balance") && !offlineOnly,
-            IntArg(args, "--quota-interval-seconds", 10), IntArg(args, "--radar-interval-minutes", 10) * 60,
-            false, exitFollower);
     }
 
     private static bool HasArg(string[] args, string name)

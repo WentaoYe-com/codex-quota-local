@@ -115,6 +115,55 @@ internal static class QuotaReaderTests
             File.Delete(path);
             Directory.Delete(directory);
         }
+
+        // Antigravity synthetic tests (no network, no real user data)
+        Check(AntigravityQuotaReader.IsAllowedLoopbackEndpoint(new Uri("http://127.0.0.1:59702/exa.language_server_pb.LanguageServerService/GetUserStatus")),
+            "antigravity loopback http allowed");
+        Check(AntigravityQuotaReader.IsAllowedLoopbackEndpoint(new Uri("https://127.0.0.1:59701/exa.language_server_pb.LanguageServerService/GetUserStatus")),
+            "antigravity loopback https allowed");
+        Check(!AntigravityQuotaReader.IsAllowedLoopbackEndpoint(new Uri("https://example.com:59701/exa.language_server_pb.LanguageServerService/GetUserStatus")),
+            "antigravity remote host blocked");
+        Check(!AntigravityQuotaReader.IsAllowedLoopbackEndpoint(new Uri("file:///C:/Windows/win.ini")),
+            "antigravity non-http scheme blocked");
+
+        string agyJson = "{\"userStatus\":{" +
+            "\"name\":\"Redacted User\",\"email\":\"redacted@example.com\"," +
+            "\"userTier\":{\"name\":\"Google AI Pro\",\"availableCredits\":[{\"creditType\":\"GOOGLE_ONE_AI\",\"creditAmount\":\"125.5\"}]}," +
+            "\"cascadeModelConfigData\":{\"clientModelConfigs\":[" +
+            "{\"label\":\"Gemini Neon (High)\",\"modelId\":\"gemini-neon-high\",\"quotaInfo\":{\"remainingFraction\":0.759,\"resetTime\":\"2026-12-28T20:30:00Z\"}}," +
+            "{\"label\":\"Gemini Carbon (Medium)\",\"modelId\":\"gemini-carbon-medium\",\"quotaInfo\":{\"remainingFraction\":0.759,\"resetTime\":\"2026-12-28T20:30:00Z\"}}," +
+            "{\"label\":\"Claude Sonnet (High)\",\"modelId\":\"claude-sonnet-high\",\"quotaInfo\":{\"remainingFraction\":1.0,\"resetTime\":\"2026-12-28T21:00:00Z\"}}," +
+            "{\"label\":\"Claude Opus (High)\",\"modelId\":\"claude-opus-high\",\"quotaInfo\":{\"resetTime\":\"2026-12-28T22:00:00Z\"}}" +
+            "]}}}";
+        AntigravityQuotaSnapshot agySnap = AntigravityQuotaReader.ParseUserStatusSnapshot(agyJson, now);
+        Check(agySnap != null && agySnap.TierName == "Google AI Pro", "antigravity tier parsed without retaining personal identity");
+        Check(agySnap.Pools.Count == 3, "antigravity models grouped by family and shared quota bucket");
+        Check(agySnap.Pools[0].DisplayName == "Gemini" && agySnap.Pools[0].ModelCount == 2 && Math.Abs(agySnap.Pools[0].RemainingPercent - 75.9) < 0.05,
+            "antigravity shared Gemini pool aggregated");
+        Check(agySnap.CreditBalanceAvailable && agySnap.CreditBalance == 125.5m, "antigravity optional AI credits parsed");
+        DateTime fixedNow = UnixTime.ToLocal(agySnap.Pools[0].ResetAtUnix).AddHours(-2);
+        string formattedAgy = QuotaOverlayForm.FormatAntigravitySnapshot(agySnap, true, true, fixedNow);
+        Check(formattedAgy.Contains("Gemini 75.9% (2h00m -> ") && formattedAgy.Contains("Credits 125.5"),
+            "antigravity overlay formats countdown, reset time, and credits");
+
+        string agyHome = Path.Combine(Path.GetTempPath(), "agy-quota-test-" + Guid.NewGuid().ToString("N"));
+        string daemonDir = Path.Combine(agyHome, "daemon");
+        Directory.CreateDirectory(daemonDir);
+        try
+        {
+            string deadHub = Path.Combine(daemonDir, "hub_51000.json");
+            string liveHub = Path.Combine(daemonDir, "hub_52000.json");
+            File.WriteAllText(deadHub, "{\"pid\":999991,\"httpPort\":51000,\"httpsPort\":51001,\"csrfToken\":\"tok-dead\"}");
+            File.WriteAllText(liveHub, "{\"pid\":4242,\"httpPort\":52000,\"httpsPort\":52001,\"csrfToken\":\"tok-live\"}");
+            var discovered = AntigravityQuotaReader.DiscoverEndpoints(agyHome, delegate(int pid) { return pid == 4242; });
+            Check(discovered.Count == 2 && discovered[0].Port == 52000 && !discovered[0].UseHttps && discovered[1].Port == 52001 && discovered[1].UseHttps,
+                "antigravity daemon discovery skips dead PIDs and prioritizes HTTP loopback");
+        }
+        finally
+        {
+            Directory.Delete(agyHome, true);
+        }
+
         Console.WriteLine("Passed " + passed + " tests (synthetic data, no network or credentials).");
     }
 }

@@ -1,22 +1,26 @@
 # Privacy
 
-Codex Quota Local is designed to keep quota reads local-first and inspectable.
+Codex Quota Local is designed to keep quota reads local-first, non-persistent, and inspectable.
 
-## Default mode
+## Default / Follow-All mode
 
-When launched without flags:
+When launched without flags or via `Run-Follow-All.cmd`:
 
 ```powershell
-.\CodexQuotaLocal.exe
+.\CodexQuotaLocal.exe --follow-all --radar --balance
 ```
 
-the app:
+the app runs a single local tray process that watches for `ChatGPT` / `Codex` and `Antigravity` desktop windows:
 
-- Reads `~/.codex/logs_2.sqlite` in read-only mode.
-- Parses Codex rate-limit headers already stored by Codex.
-- If local quota data is missing, at least 60 seconds old, has an invalid timestamp, or has a passed reset time, reads `~/.codex/auth.json` in memory.
-- In that case, sends an authenticated GET request to `https://chatgpt.com/backend-api/wham/usage` at the configured quota refresh interval (10 seconds by default). HTTP caching and automatic redirects are disabled.
-- Does not create telemetry, analytics, history, or startup entries.
+- **Codex**:
+  - Reads `~/.codex/logs_2.sqlite` in read-only mode and parses rate-limit headers already recorded by Codex.
+  - If local quota data is missing, at least 60 seconds old, has an invalid timestamp, or has a passed reset time (or when `--balance` / `--live` is active), reads `~/.codex/auth.json` in memory and sends an authenticated GET request to `https://chatgpt.com/backend-api/wham/usage` with HTTP caching and automatic redirects disabled.
+- **Antigravity**:
+  - Reads `~/.gemini/antigravity/daemon/hub_*.json` to locate the active local `language_server` PID, port, and local CSRF token.
+  - Sends a local-only POST request to `http://127.0.0.1:<port>/exa.language_server_pb.LanguageServerService/GetUserStatus` (or `https://127.0.0.1:<port>/...`), strictly restricted to `127.0.0.1` loopback with redirects and caching disabled.
+  - Intentionally ignores personal identity fields in the response (`name`, `email`, `profilePictureUrl`) so they are neither stored in memory snapshots nor printed by CLI `--snapshot`.
+- **Idle throttling**: When a target desktop app is not running, background polling for that target pauses automatically.
+- Does not create telemetry, analytics, usage history files, settings files, services, registry keys, or startup entries.
 
 ## Offline-only mode
 
@@ -28,19 +32,13 @@ When launched with:
 
 the app:
 
-- Reads `~/.codex/logs_2.sqlite` in read-only mode.
+- Reads `~/.codex/logs_2.sqlite` in read-only mode for Codex.
 - Does not read `~/.codex/auth.json`.
-- Does not make network requests.
+- Disables credit balance requests and makes zero external internet requests (Antigravity, if enabled, communicates exclusively over `127.0.0.1` local loopback IPC).
 
 ## Radar mode
 
-When launched with:
-
-```powershell
-.\CodexQuotaLocal.exe --radar
-```
-
-the app additionally sends unauthenticated GET requests to:
+When launched with `--radar`, the app sends unauthenticated GET requests (with redirects disabled) to:
 
 ```text
 https://codex-reset.com/api/forecast
@@ -48,58 +46,19 @@ https://codexreset.app/api/signal
 https://savemetibo.com/status.json
 ```
 
-This request does not include Codex credentials, account ids, local quota logs, file paths, or user content.
-
-Radar mode refreshes every 10 minutes by default. The interval can be changed with:
-
-```powershell
-.\CodexQuotaLocal.exe --radar --radar-interval-minutes 15
-```
-
-## Follow-Codex mode
-
-When launched with the full-feature convenience script (equivalent to `--follow-codex --radar --balance`):
-
-```powershell
-.\Run-Follow-Codex.cmd
-```
-
-the app keeps a lightweight local watcher running. It checks for local `ChatGPT` or `Codex` desktop processes every 2 seconds, creates the overlay in the same process while the host exists, and closes the overlay when the host exits. Exactly one tray icon is visible at a time and offers an `Exit follower` command.
-
-Follow-Codex mode does not create startup entries, services, registry keys, telemetry, analytics, history, or credential caches. The bundled script enables balance and radar; their network behavior is described in the adjacent sections.
-
-## Live-first mode
-
-When launched with:
-
-```powershell
-.\CodexQuotaLocal.exe --live
-```
-
-the app reads `~/.codex/auth.json` in memory and sends an authenticated GET request to:
-
-```text
-https://chatgpt.com/backend-api/wham/usage
-```
-
-The access token and account id are used only for that request. They are not logged, displayed, copied into this project, or written to disk. If the live request fails, the app falls back only to fresh local logs. Expired records are not displayed as current quota.
+These requests never include Codex or Antigravity credentials, account ids, local logs, file paths, or user content.
 
 ## Credit balance mode
 
-When launched with `--balance`, or enabled from the tray menu, the app reads the `credits` object returned by the same authenticated usage request. It displays only the balance rounded to two decimal places, `unlimited`, or an unavailable marker.
+When launched with `--balance` (or enabled from the tray menu), the app reads the `credits` object from the existing Codex `wham/usage` response and any optional `availableCredits` amount from the local Antigravity `GetUserStatus` response. No extra external endpoint is contacted. `--offline-only` disables balance mode.
 
-Credit balance mode does not add another endpoint. It requires `auth.json` and makes the usage request at the configured quota refresh interval. The token, account id, full response, and balance history are not stored or sent to radar providers. `--offline-only` disables credit balance mode even if `--balance` is also present.
+## Data retained & local paths
 
-## Data retained
+Quota percentages, reset times, credit balances, and radar probabilities exist only in process memory while the app is running. Diagnostic messages redact local filesystem paths.
 
-Quota percentages, reset times, credit balance, and radar probabilities are kept in process memory while the app is running. The app does not create a quota history database or credential cache.
+Data directories are resolved from:
 
-## Local paths
+- Codex: `CODEX_QUOTA_DATA_DIR` -> `CODEX_HOME` -> `%USERPROFILE%\.codex`
+- Antigravity: `ANTIGRAVITY_QUOTA_DATA_DIR` -> `%USERPROFILE%\.gemini\antigravity`
 
-The app resolves Codex data from:
-
-1. `CODEX_QUOTA_DATA_DIR`
-2. `CODEX_HOME`
-3. `%USERPROFILE%\.codex`
-
-No personal path is embedded in the release package.
+No personal path, email, username, token, or account id is embedded in the source or release package.

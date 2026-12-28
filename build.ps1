@@ -1,6 +1,6 @@
 $ErrorActionPreference = 'Stop'
 
-$version = '0.4.1'
+$version = '0.5.0'
 $compiler = 'C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe'
 if (-not (Test-Path -LiteralPath $compiler)) {
     throw 'The built-in Windows C# compiler was not found.'
@@ -59,6 +59,7 @@ Copy-Item -LiteralPath (Join-Path $projectDir 'SECURITY.md') -Destination $stage
 Copy-Item -LiteralPath (Join-Path $projectDir 'CHANGELOG.md') -Destination $stageDir
 Copy-Item -LiteralPath (Join-Path $projectDir 'LICENSE') -Destination $stageDir
 Copy-Item -LiteralPath (Join-Path $projectDir 'Run-Follow-Codex.cmd') -Destination $stageDir
+Copy-Item -LiteralPath (Join-Path $projectDir 'Run-Follow-All.cmd') -Destination $stageDir
 
 if (Test-Path -LiteralPath $zipPath) {
     Remove-Item -LiteralPath $zipPath -Force
